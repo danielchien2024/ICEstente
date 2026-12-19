@@ -15,7 +15,7 @@ import makeWASocket, {
 } from 'baileys';
 import qrcode from 'qrcode-terminal';
 import type { ParticipantChange } from '../app/auth-service.ts';
-import type { Clock, GroupInfo, Logger, WhatsAppPort } from '../app/ports.ts';
+import type { Clock, GroupInfo, Logger, OutboundDocument, WhatsAppPort } from '../app/ports.ts';
 import { MediaTooLargeError, systemClock } from '../app/ports.ts';
 import type { Config } from '../config.ts';
 import { isGroupJid, normalizeJid, phoneFromJid } from '../domain/identity.ts';
@@ -60,7 +60,11 @@ export interface BaileysSocketLike {
     removeAllListeners(): void;
   };
   end(error: Error | undefined): void;
-  sendMessage(jid: string, content: { text: string }, options?: { quoted?: WAMessage }): Promise<WAMessage | undefined>;
+  sendMessage(
+    jid: string,
+    content: { text: string } | { document: Buffer; mimetype: string; fileName: string; caption?: string },
+    options?: { quoted?: WAMessage },
+  ): Promise<WAMessage | undefined>;
   groupMetadata(jid: string): Promise<GroupMetadata>;
   groupLeave(jid: string): Promise<void>;
   rejectCall(callId: string, callFrom: string): Promise<void>;
@@ -110,6 +114,12 @@ const SILENT_LOGGER: NonNullable<UserFacingSocketConfig['logger']> = {
   error: noop,
 };
 
+function toBufferView(bytes: Uint8Array): Buffer {
+  return Buffer.isBuffer(bytes)
+    ? bytes
+    : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
 async function readBoundedMedia(
   source: MediaDownloadResult,
   maxBytes: number | undefined,
@@ -119,7 +129,7 @@ async function readBoundedMedia(
     if (maxBytes !== undefined && source.byteLength > maxBytes) {
       throw new MediaTooLargeError(maxBytes, source.byteLength);
     }
-    return Buffer.isBuffer(source) ? source : Buffer.from(source.buffer, source.byteOffset, source.byteLength);
+    return toBufferView(source);
   }
 
   const chunks: Uint8Array[] = [];
@@ -149,8 +159,7 @@ async function readBoundedMedia(
   }
 
   if (chunks.length === 1) {
-    const only = chunks[0]!;
-    return Buffer.isBuffer(only) ? only : Buffer.from(only.buffer, only.byteOffset, only.byteLength);
+    return toBufferView(chunks[0]!);
   }
   return Buffer.concat(chunks, total);
 }
@@ -306,19 +315,52 @@ export class BaileysAdapter implements WhatsAppPort {
   }
 
   async sendMessage(chatId: string, text: string, opts?: { replyToWaId?: string }): Promise<{ waId: string; suppressed?: boolean }> {
+    return this.sendPayload(chatId, { text }, { chars: text.length, reply: text }, opts);
+  }
+
+  async sendDocument(
+    chatId: string,
+    doc: OutboundDocument,
+    opts?: { replyToWaId?: string },
+  ): Promise<{ waId: string; suppressed?: boolean }> {
+    return this.sendPayload(
+      chatId,
+      {
+        document: toBufferView(doc.bytes),
+        mimetype: doc.mimeType,
+        fileName: doc.fileName,
+        ...(doc.caption ? { caption: doc.caption } : {}),
+      },
+      {
+        kind: 'document',
+        mimeType: doc.mimeType,
+        bytes: doc.bytes.byteLength,
+        chars: doc.caption?.length ?? 0,
+        fileName: doc.fileName,
+        caption: doc.caption ?? null,
+      },
+      opts,
+    );
+  }
+
+  private async sendPayload(
+    chatId: string,
+    payload: Parameters<BaileysSocketLike['sendMessage']>[1],
+    shadowMeta: Record<string, unknown>,
+    opts?: { replyToWaId?: string },
+  ): Promise<{ waId: string; suppressed?: boolean }> {
     if (this.config.wa.shadowMode) {
       const waId = `shadow_${this.clock.now()}_${this.shadowSeq++}`;
       this.log.info('wa.shadow_suppressed_send', {
         chatId,
         replyToWaId: opts?.replyToWaId ?? null,
-        chars: text.length,
-        reply: text,
+        ...shadowMeta,
       });
       return { waId, suppressed: true };
     }
     if (!this.sock || this.phase !== 'open') throw new Error('WhatsApp socket is not connected');
     const quoted = opts?.replyToWaId ? this.recentMessages.get(`${normalizeJid(chatId)}:${opts.replyToWaId}`) : undefined;
-    const sent = await this.sock.sendMessage(chatId, { text }, quoted ? { quoted } : undefined);
+    const sent = await this.sock.sendMessage(chatId, payload, quoted ? { quoted } : undefined);
     return { waId: sent?.key?.id ?? `sent_${this.clock.now()}` };
   }
 

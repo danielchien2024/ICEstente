@@ -1,6 +1,6 @@
 # SinoBridge
 
-O **ICEstente** interpreta conversas em português brasileiro e chinês simplificado no WhatsApp. Traduz, explica nuances, transcreve áudios, lê imagens e documentos sob demanda e acompanha decisões, prazos e relações de trabalho. O nome visível é configurável.
+O **ICEstente** interpreta conversas em português brasileiro e chinês simplificado no WhatsApp. Traduz, explica nuances, transcreve áudios, lê imagens e documentos sob demanda, gera planilhas e documentos (`.xlsx`, `.csv` e `.docx`) sob pedido e acompanha decisões, prazos e relações de trabalho. O nome visível é configurável.
 
 ## Como usar
 
@@ -11,6 +11,7 @@ Em um grupo autorizado, o assistente envia automaticamente uma apresentação cu
 | Explicar no contexto | `@ICEstente` (sozinho ou respondendo a uma mensagem/áudio) |
 | Traduzir direto | `Olá, como você está? @ICEstente t` ou `@ICEstente t` (respondendo ou sobre a última mensagem) |
 | Tirar dúvida / continuar | `@ICEstente qual foi o prazo confirmado?` ou responder a uma mensagem do assistente |
+| Gerar planilha / documento | `@ICEstente gera uma planilha com os custos dos embarques` (`.xlsx`, `.csv` sob pedido ou `.docx`) |
 | Ver orientações de uso | `@ICEstente help` (sem custo de IA) |
 
 No privado, os autorizadores podem escrever, falar ou encaminhar mensagens sem menção. Use `<texto> t` ou `t` (citando ou sobre a anterior) para tradução direta. Um texto encaminhado sozinho pede tradução; uma sequência de encaminhamentos próximos recebe uma explicação conjunta.
@@ -32,7 +33,7 @@ Crie `.env` a partir de [`.env.example`](.env.example) somente na primeira insta
 - `AUTHORIZED_NUMBERS` aceita telefones com DDI ou LIDs separados por vírgulas. Confira os identificadores reconhecidos pelo WhatsApp. Uma lista vazia impede o atendimento e pode provocar saídas de grupos.
 - `ICE_ID` identifica uma única conta estável dessa lista. Vazio desativa a memória pessoal e as consultas entre grupos.
 - `GEMINI_API_KEY` habilita os recursos de IA. `MONTHLY_BUDGET_USD` define o teto mensal em dólares (padrão `100`; `0` registra gastos sem bloquear). `TIMEZONE` define o horário das mensagens e das notas. `DM_DEFAULT_LANG` define o idioma de referência no privado (`pt` ou `zh`).
-- `AUDIO_TRANSCRIPTION` aceita `eager` para transcrever ao receber, `lazy` sob demanda ou `off`. O limite padrão é 600 segundos. Imagens (`jpeg`, `png`, `webp` até 6 MB) e documentos (`.pdf`, `.xlsx`, `.docx`, `.csv`, `.txt` até 12 MB) são lidos sob demanda (0 download passivo na chegada). `FORWARD_BATCH_WINDOW_MS` agrupa encaminhamentos por 2,5 segundos por padrão. Zero desativa o agrupamento temporal.
+- `AUDIO_TRANSCRIPTION` aceita `eager` para transcrever ao receber, `lazy` sob demanda ou `off`. O limite padrão é 600 segundos. Imagens (`jpeg`, `png`, `webp` até 6 MB) e documentos (`.pdf`, `.xlsx`, `.docx`, `.csv`, `.txt` até 12 MB) são lidos sob demanda (0 download passivo na chegada), e arquivos `.xlsx`, `.csv` e `.docx` (até 1 MB) são gerados sob pedido no WhatsApp sem armazenar bytes binários no banco. `FORWARD_BATCH_WINDOW_MS` agrupa encaminhamentos por 2,5 segundos por padrão. Zero desativa o agrupamento temporal.
 
 ## Hospedagem contínua
 

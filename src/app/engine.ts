@@ -5,6 +5,7 @@ import { GEMINI_MODEL } from '../budget/pricing.ts';
 import type { Config } from '../config.ts';
 import { callPaid } from './paid-call.ts';
 import { classifyInteraction, resolveResponseLang } from '../domain/interaction.ts';
+import { detectFileGenerationIntent, FILE_GEN_MAX_OUTPUT_TOKENS } from '../domain/file-gen.ts';
 import { isMediaAttachmentKind } from '../domain/media.ts';
 import { detectLang, estimateTokens, fold, truncate } from '../domain/text.ts';
 import type { InboundCall, InboundMessage, Intent, Lang, StoredMessage, TargetRef, TranscriptStatus } from '../domain/types.ts';
@@ -22,6 +23,7 @@ import {
   unsupportedMediaReply,
 } from '../ops/replies.ts';
 import { AuthService, type ParticipantChange } from './auth-service.ts';
+import { finalizeGeneratedFileReply, type BuiltGeneratedFile } from './file-generator.ts';
 import { initialMediaMeta, MediaExtractor, mergeExtractedContext } from './media-extractor.ts';
 import { type Clock, type LlmPort, type Logger, type RespondOutput, type WhatsAppPort } from './ports.ts';
 import { Transcriber } from './transcriber.ts';
@@ -735,13 +737,18 @@ export class SinoBridgeEngine {
       ? targets.map((m) => (m.id === triggerId ? { ...m, text: instruction } : m))
       : targets;
 
+    const fileIntent =
+      !msg.isForwarded && intent !== 'translate' && queryText !== ''
+        ? detectFileGenerationIntent(queryText)
+        : { active: false, requestedCsv: false };
+
     // Generate response through centralized auth + budget boundary with bounded retries and truncation recovery.
     const estimatedInput =
       PROMPT_OVERHEAD_TOKENS +
       ctx.estimatedTokens +
       estimateTokens(instruction) +
       estimateTokens(safeFallback);
-    let respondMaxOutput = 2048;
+    let respondMaxOutput = fileIntent.active ? FILE_GEN_MAX_OUTPUT_TOKENS : 2048;
 
     const startedAt = this.clock.now();
     let finalOut: RespondOutput | null = null;
@@ -768,6 +775,7 @@ export class SinoBridgeEngine {
             targetUnavailable,
             context, memory: ctx.memory, groupNames: ctx.groupNames,
             checkMemory,
+            ...(fileIntent.active ? { allowFile: true } : {}),
             model,
             maxOutputTokens: respondMaxOutput,
           }),
@@ -793,7 +801,7 @@ export class SinoBridgeEngine {
 
       if (step.output.truncated) {
         this.log.warn('request.response_truncated', { requestId, chatId: msg.chatId, attempt, maxOutputTokens: respondMaxOutput });
-        if (attempt < LLM_MAX_ATTEMPTS) {
+        if (!fileIntent.active && attempt < LLM_MAX_ATTEMPTS) {
           respondMaxOutput *= 2;
           continue;
         }
@@ -804,6 +812,17 @@ export class SinoBridgeEngine {
 
     if (!finalOut) return finish('failed', 'exhausted_attempts', { targetMessageId: primaryTarget?.id ?? null, responseLang });
 
+    const resolved: ReturnType<typeof finalizeGeneratedFileReply> = fileIntent.active
+      ? finalizeGeneratedFileReply(finalOut, { lang: responseLang, requestedCsv: fileIntent.requestedCsv })
+      : {
+          text: finalOut.truncated ? `${finalOut.text}${truncatedNotice(responseLang)}` : finalOut.text,
+          reason: finalOut.truncated ? 'truncated' : null,
+          skipMemoryAction: false,
+        };
+    if (resolved.warning) {
+      this.log.warn(resolved.warning.event, { requestId, chatId: msg.chatId, detail: resolved.warning.detail });
+    }
+
     const extraMemoryIds: number[] = [];
     if (targetRef.kind === 'quoted' && single && !single.isBot && !notes.some((n) => n.sources.includes(single.id))) {
       extraMemoryIds.push(single.id);
@@ -813,17 +832,18 @@ export class SinoBridgeEngine {
         extraMemoryIds.push(id);
       }
     }
-    const memoryAction: MemoryAction | undefined = checkMemory
-      ? finalOut.shouldConsolidate
-        ? { mode: 'activate', scope: memoryScope!, extraIds: extraMemoryIds }
-        : { mode: 'seen', ownOnly: privateIce }
-      : undefined;
+    const memoryAction: MemoryAction | undefined =
+      checkMemory && !resolved.skipMemoryAction
+        ? finalOut.shouldConsolidate
+          ? { mode: 'activate', scope: memoryScope!, extraIds: extraMemoryIds }
+          : { mode: 'seen', ownOnly: privateIce }
+        : undefined;
 
-    const finalText = finalOut.truncated ? `${finalOut.text}${truncatedNotice(responseLang)}` : finalOut.text;
     const outcome = await this.finishWithReply({
       ...reply, evidenceAuthorized, memoryAction,
-      text: finalText,
-      reason: finalOut.truncated ? 'truncated' : null,
+      text: resolved.text,
+      document: resolved.document,
+      reason: resolved.reason,
       sources: ctx.sourceIds,
       model,
       costMicros: work.costMicros,
@@ -841,7 +861,15 @@ export class SinoBridgeEngine {
         truncated: finalOut.truncated === true,
         shouldConsolidate: finalOut.shouldConsolidate ?? null,
         costMicros: work.costMicros,
-        reply: finalText,
+        ...(resolved.document
+          ? {
+              generatedFormat: resolved.document.format,
+              generatedBytes: resolved.document.bytes.byteLength,
+              ...resolved.document.stats,
+              fileName: resolved.document.fileName,
+            }
+          : {}),
+        reply: resolved.text,
       });
     }
     return outcome;
@@ -858,6 +886,7 @@ export class SinoBridgeEngine {
     chatId: string;
     replyToWaId: string;
     text: string;
+    document?: BuiltGeneratedFile;
     reason: string | null;
     targetMessageId: number | null;
     responseLang: Lang;
@@ -865,7 +894,7 @@ export class SinoBridgeEngine {
     model?: string;
     costMicros: number;
   }): Promise<MessageOutcome> {
-    const sent = await this.sendAndStoreReply(input.chatId, input.text, input.replyToWaId, input.evidenceAuthorized);
+    const sent = await this.sendAndStoreReply(input.chatId, input.text, input.replyToWaId, input.evidenceAuthorized, input.document);
     const base = {
       targetMessageId: input.targetMessageId,
       responseLang: input.responseLang,
@@ -926,11 +955,23 @@ export class SinoBridgeEngine {
     text: string,
     replyToWaId?: string,
     authorized = () => this.auth.isChatAuthorized(chatId),
+    document?: BuiltGeneratedFile,
   ): Promise<{ status: 'sent'; id: number | null; waId: string } | { status: 'unauthorized' } | { status: 'send_failed'; error: string }> {
     if (!await authorized()) return { status: 'unauthorized' };
     let sent: { waId: string; suppressed?: boolean };
     try {
-      sent = await this.wa.sendMessage(chatId, text, replyToWaId ? { replyToWaId } : undefined);
+      sent = document
+        ? await this.wa.sendDocument(
+            chatId,
+            {
+              bytes: document.bytes,
+              mimeType: document.mimeType,
+              fileName: document.fileName,
+              ...(text ? { caption: text } : {}),
+            },
+            replyToWaId ? { replyToWaId } : undefined,
+          )
+        : await this.wa.sendMessage(chatId, text, replyToWaId ? { replyToWaId } : undefined);
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
       this.log.warn('request.send_failed', { chatId, error });
@@ -947,8 +988,8 @@ export class SinoBridgeEngine {
         senderId: botId,
         senderName: this.config.botName,
         timestamp: now,
-        kind: 'text',
-        text,
+        kind: document ? 'document' : 'text',
+        text: text || null,
         lang: detectLang(text),
         quotedWaId: replyToWaId ?? null,
         quotedText: null,
@@ -956,6 +997,15 @@ export class SinoBridgeEngine {
         isForwarded: false,
         audioSeconds: null,
         mediaRef: null,
+        ...(document
+          ? {
+              mediaMime: document.mimeType,
+              mediaName: document.fileName,
+              mediaBytes: document.bytes.byteLength,
+              mediaStatus: 'done' as const,
+              mediaExtract: document.summary,
+            }
+          : {}),
         transcriptStatus: 'none',
       },
       now,

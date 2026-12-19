@@ -42,6 +42,7 @@ class FakeBaileysSocket implements BaileysSocketLike {
   };
   private readonly listeners = new Map<string, Array<(arg: never) => void>>();
   readonly sent: Array<{ jid: string; text: string; quoted?: WAMessage }> = [];
+  readonly sentDocuments: Array<{ jid: string; document: Buffer; mimetype: string; fileName: string; caption?: string; quoted?: WAMessage }> = [];
   readonly left: string[] = [];
   readonly rejectedCalls: Array<{ callId: string; callFrom: string }> = [];
   readonly groups = new Map<string, GroupMetadata>();
@@ -69,9 +70,17 @@ class FakeBaileysSocket implements BaileysSocketLike {
     this.ended = true;
   }
 
-  async sendMessage(jid: string, content: { text: string }, options?: { quoted?: WAMessage }): Promise<WAMessage | undefined> {
-    this.sent.push({ jid, text: content.text, quoted: options?.quoted });
-    return { key: { remoteJid: jid, id: `wa_out_${this.sent.length}`, fromMe: true } } as WAMessage;
+  async sendMessage(
+    jid: string,
+    content: { text: string } | { document: Buffer; mimetype: string; fileName: string; caption?: string },
+    options?: { quoted?: WAMessage },
+  ): Promise<WAMessage | undefined> {
+    if ('text' in content) {
+      this.sent.push({ jid, text: content.text, quoted: options?.quoted });
+      return { key: { remoteJid: jid, id: `wa_out_${this.sent.length}`, fromMe: true } } as WAMessage;
+    }
+    this.sentDocuments.push({ jid, ...content, quoted: options?.quoted });
+    return { key: { remoteJid: jid, id: `wa_doc_${this.sentDocuments.length}`, fromMe: true } } as WAMessage;
   }
 
   async groupMetadata(jid: string): Promise<GroupMetadata> {
@@ -990,6 +999,45 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
       assert.match(h.sock.sent[1]!.text, /12 MB/);
     } finally {
       await h.close();
+    }
+  });
+
+  it('sends generated documents over socket in live mode and suppresses upload/content logs in shadow mode', async () => {
+    const groupId = '1203630445@g.us';
+    const payload = new Uint8Array([80, 75, 3, 4, 10, 20]);
+    const doc = {
+      bytes: payload,
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      fileName: 'Custos_Confidenciais.xlsx',
+      caption: 'Planilha secreta do embarque',
+    };
+
+    for (const shadow of [true, false]) {
+      const h = await createWaHarness({
+        clock: new FakeClock('2026-12-19T12:00:00Z'),
+        env: { WA_SHADOW_MODE: String(shadow) },
+        open: true,
+      });
+      try {
+        const res = await h.wa.sendDocument(groupId, doc);
+        if (shadow) {
+          assert.equal(res.suppressed, true);
+          assert.equal(h.sock.sentDocuments.length, 0, 'shadow mode must not upload or send documents');
+          const logs = h.sink.lines.join('\n');
+          assert.equal(logs.includes('Custos_Confidenciais.xlsx'), false);
+          assert.equal(logs.includes('Planilha secreta'), false);
+          assert.ok(h.sink.entries().some((e) => e.event === 'wa.shadow_suppressed_send' && e.kind === 'document' && e.bytes === 6));
+        } else {
+          assert.equal(res.suppressed, undefined);
+          assert.equal(h.sock.sentDocuments.length, 1);
+          assert.equal(h.sock.sentDocuments[0]?.fileName, 'Custos_Confidenciais.xlsx');
+          assert.equal(h.sock.sentDocuments[0]?.mimetype, doc.mimeType);
+          assert.equal(h.sock.sentDocuments[0]?.caption, doc.caption);
+          assert.equal(h.sock.sentDocuments[0]?.document.buffer, payload.buffer, 'sendDocument must avoid extra buffer copy');
+        }
+      } finally {
+        await h.close();
+      }
     }
   });
 });

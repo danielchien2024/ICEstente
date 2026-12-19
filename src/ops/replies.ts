@@ -54,3 +54,24 @@ export function truncatedNotice(lang: Lang): string {
     ? '\n\n（提示：回复达到长度上限，可能未完整显示，如需后续请直接回复继续。）'
     : '\n\n_(Aviso: a resposta atingiu o limite de tamanho e pode estar incompleta — responda pedindo para continuar se precisar do restante.)_';
 }
+
+export function pdfFallbackNotice(lang: Lang, format: 'docx' | 'xlsx'): string {
+  if (lang === 'zh') {
+    return format === 'xlsx'
+      ? '（已生成 .xlsx 表格，请在 Excel 或 Google Sheets 中打开后导出/另存为 PDF。）'
+      : '（已生成 .docx 文档，请在 Word 或 Google Docs 中打开后导出/另存为 PDF。）';
+  }
+  return format === 'xlsx'
+    ? '_(Enviei em .xlsx — abra no Excel ou Google Sheets e salve/exporte como PDF.)_'
+    : '_(Enviei em .docx — abra no Word ou Google Docs e salve/exporte como PDF.)_';
+}
+
+export function fileTooLargeToGenerateReply(lang: Lang): string {
+  return lang === 'zh'
+    ? '文件内容超出单次生成上限，未能完整生成。请缩小范围（如按时间、分组或部分项目）后再试。'
+    : 'O conteúdo ficou grande demais para gerar o arquivo completo de uma vez. Peça um recorte menor (por exemplo, menos itens ou um período específico).';
+}
+
+export function defaultGeneratedFileCaption(lang: Lang): string {
+  return lang === 'zh' ? '已按你的要求生成文件。' : 'Segue o arquivo gerado.';
+}

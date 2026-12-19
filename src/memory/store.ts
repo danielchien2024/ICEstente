@@ -27,6 +27,7 @@ type NewMessage = Omit<
   mediaName?: string | null;
   mediaBytes?: number | null;
   mediaStatus?: MediaStatus;
+  mediaExtract?: string | null;
 };
 
 export type RequestStatus = 'pending' | 'done' | 'denied' | 'failed' | 'expired';
@@ -312,11 +313,11 @@ export class Store {
       const mediaStatus: MediaStatus = m.mediaStatus ?? 'none';
       const r = this.run(
         `INSERT OR IGNORE INTO messages (chat_id, wa_id, sender_id, sender_name, ts, kind, text, lang, quoted_wa_id, quoted_text,
-           is_bot, is_forwarded, audio_seconds, media_ref, media_mime, media_name, media_bytes, media_status, transcript_status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           is_bot, is_forwarded, audio_seconds, media_ref, media_mime, media_name, media_bytes, media_status, media_extract, transcript_status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         m.chatId, m.waId, m.senderId, m.senderName, m.timestamp, m.kind, m.text, m.lang, m.quotedWaId, m.quotedText,
         m.isBot ? 1 : 0, m.isForwarded ? 1 : 0, m.audioSeconds, m.mediaRef,
-        m.mediaMime ?? null, m.mediaName ?? null, m.mediaBytes ?? null, mediaStatus, m.transcriptStatus, now,
+        m.mediaMime ?? null, m.mediaName ?? null, m.mediaBytes ?? null, mediaStatus, m.mediaExtract ?? null, m.transcriptStatus, now,
       );
       if (r.changes === 0) {
         const existing = this.get('SELECT id FROM messages WHERE chat_id = ? AND wa_id = ?', m.chatId, m.waId);

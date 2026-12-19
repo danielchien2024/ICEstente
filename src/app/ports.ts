@@ -1,4 +1,5 @@
 import type { TokenUsage } from '../budget/pricing.ts';
+import type { GeneratedFileSpec } from '../domain/file-gen.ts';
 import type { BotIdentity } from '../domain/interaction.ts';
 import type { ChatType, DetectedLang, Intent, Lang, PersonRef, StoredMessage } from '../domain/types.ts';
 
@@ -20,6 +21,13 @@ export interface GroupInfo {
   participants: PersonRef[];
 }
 
+export interface OutboundDocument {
+  bytes: Uint8Array;
+  mimeType: string;
+  fileName: string;
+  caption?: string;
+}
+
 export interface WhatsAppPort {
   getBotIdentity(): BotIdentity;
   isConnected(): boolean;
@@ -31,6 +39,8 @@ export interface WhatsAppPort {
   /** Downloads an image or document payload into memory on demand (never persisted on disk), aborting if `maxBytes` is exceeded. */
   downloadMedia(mediaRef: string, opts?: { maxBytes?: number }): Promise<{ bytes: Uint8Array; mimeType: string } | null>;
   sendMessage(chatId: string, text: string, opts?: { replyToWaId?: string }): Promise<{ waId: string; suppressed?: boolean }>;
+  /** Sends a generated document payload from memory (respecting shadow mode). */
+  sendDocument(chatId: string, doc: OutboundDocument, opts?: { replyToWaId?: string }): Promise<{ waId: string; suppressed?: boolean }>;
   /** Attempts to reject an incoming call; returns false if unsupported or impossible. */
   rejectCall(callId: string, fromJid: string): Promise<boolean>;
 }
@@ -136,6 +146,8 @@ export interface RespondInput {
   context: readonly StoredMessage[];
   /** When true, asks the model to return structured `{ shouldConsolidate, reply }`. */
   checkMemory?: boolean;
+  /** When true, activates single-call structured file generation (`.xlsx`/`.csv`/`.docx`) alongside `reply`. */
+  allowFile?: boolean;
   model: string;
   maxOutputTokens: number;
 }
@@ -145,6 +157,7 @@ export interface RespondOutput {
   usage: TokenUsage;
   truncated?: boolean;
   shouldConsolidate?: boolean;
+  generatedFile?: GeneratedFileSpec;
 }
 
 /** Thrown when a streamed media download exceeds its format byte cap and is aborted early. */

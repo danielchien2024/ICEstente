@@ -12,6 +12,7 @@ import {
   type GroupInfo,
   type LlmPort,
   type Logger,
+  type OutboundDocument,
   type RespondInput,
   type RespondOutput,
   type SelectMediaInput,
@@ -69,6 +70,7 @@ export class FakeWhatsApp implements WhatsAppPort {
   readonly mediaDownloadErrors = new Map<string, Error>();
   readonly leftGroups: string[] = [];
   readonly sent: Array<{ chatId: string; text: string; replyToWaId?: string; waId: string }> = [];
+  readonly sentDocuments: Array<{ chatId: string; doc: OutboundDocument; replyToWaId?: string; waId: string }> = [];
   readonly rejectedCalls: Array<{ callId: string; fromJid: string }> = [];
   rejectCallResult: boolean | 'throw' = true;
   connected = true;
@@ -119,6 +121,17 @@ export class FakeWhatsApp implements WhatsAppPort {
     if (this.sendError) throw this.sendError;
     const waId = `bot_msg_${this.seq++}`;
     this.sent.push({ chatId, text, replyToWaId: opts?.replyToWaId, waId });
+    return { waId };
+  }
+
+  async sendDocument(
+    chatId: string,
+    doc: OutboundDocument,
+    opts?: { replyToWaId?: string },
+  ): Promise<{ waId: string; suppressed?: boolean }> {
+    if (this.sendError) throw this.sendError;
+    const waId = `bot_doc_${this.seq++}`;
+    this.sentDocuments.push({ chatId, doc, replyToWaId: opts?.replyToWaId, waId });
     return { waId };
   }
 

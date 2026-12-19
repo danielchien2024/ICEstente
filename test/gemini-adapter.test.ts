@@ -2,7 +2,13 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { ApiError, type GenerateContentResponse } from '@google/genai';
 import { extractTruncatedRespondJson, extractUsage, GeminiLlmAdapter, mapGeminiError, toBufferView, type GeminiModelsClient } from '../src/ai/gemini.ts';
-import { buildExtractMediaUserPrompt, buildRespondSystemPrompt, buildRespondUserPrompt, TRANSCRIBE_SYSTEM_PROMPT } from '../src/ai/prompts.ts';
+import {
+  buildExtractMediaUserPrompt,
+  buildRespondSystemPrompt,
+  buildRespondUserPrompt,
+  EXTRACT_MEDIA_SYSTEM_PROMPT,
+  TRANSCRIBE_SYSTEM_PROMPT,
+} from '../src/ai/prompts.ts';
 import { LlmError, type RespondInput } from '../src/app/ports.ts';
 import { GEMINI_MEDIA_MODEL, GEMINI_MODEL } from '../src/budget/pricing.ts';
 import type { StoredMessage } from '../src/domain/types.ts';
@@ -403,5 +409,75 @@ describe('Gemini adapter & prompts (offline)', () => {
     assert.ok(prompt.includes('Fatura_14.pdf'));
     assert.ok(prompt.includes('[legenda]: Segue a fatura final'));
     assert.ok(prompt.includes('[conteúdo extraído]: Tipo: Fatura'));
+    assert.match(EXTRACT_MEDIA_SYSTEM_PROMPT, /Incoterms.*HS\/NCM.*inglês/i);
+  });
+
+  it('activates structured file schema only when allowFile is true and avoids partial output on MAX_TOKENS', async () => {
+    const seen: Array<{ config?: Record<string, unknown> }> = [];
+    const responses: GenerateContentResponse[] = [
+      fakeResponse('Resposta simples', { promptTokenCount: 200, candidatesTokenCount: 10 }),
+      fakeResponse(
+        JSON.stringify({
+          shouldConsolidate: false,
+          reply: 'O prazo continua dia 28.',
+          file: null,
+        }),
+        { promptTokenCount: 300, candidatesTokenCount: 25 },
+      ),
+      fakeResponse(
+        JSON.stringify({
+          shouldConsolidate: true,
+          reply: 'Segue a planilha de embarque.',
+          file: {
+            format: 'xlsx',
+            fileName: 'Embarque.xlsx',
+            requestedPdf: true,
+            sheets: [{ name: 'Custos', headers: ['SKU', 'Valor'], rows: [['00123', 4850]] }],
+            document: null,
+          },
+        }),
+        { promptTokenCount: 350, candidatesTokenCount: 80 },
+      ),
+      {
+        text: '{"shouldConsolidate":false,"reply":"Segue","file":{"format":"xlsx","fileName":"Big.xlsx","sheets":[{"name":"A","headers":["X"],"rows":[["1',
+        candidates: [{ finishReason: 'MAX_TOKENS' }],
+      } as unknown as GenerateContentResponse,
+    ];
+    let idx = 0;
+    const client: GeminiModelsClient = {
+      async generateContent(params) {
+        seen.push({ config: params.config as Record<string, unknown> });
+        return responses[idx++]!;
+      },
+    };
+    const adapter = new GeminiLlmAdapter({ client });
+
+    // Normal respond: no JSON file schema.
+    const rNormal = await adapter.respond({ ...base });
+    assert.equal(rNormal.generatedFile, undefined);
+    assert.equal(seen[0]?.config?.['responseJsonSchema'], undefined);
+
+    // False positive with allowFile + checkMemory -> file: null returns plain reply.
+    const rFalsePos = await adapter.respond({ ...base, checkMemory: true, allowFile: true, maxOutputTokens: 16_384 });
+    assert.equal(rFalsePos.text, 'O prazo continua dia 28.');
+    assert.equal(rFalsePos.generatedFile, undefined);
+    assert.equal(rFalsePos.shouldConsolidate, false);
+    assert.deepEqual((seen[1]?.config?.['responseJsonSchema'] as { propertyOrdering?: string[] })?.propertyOrdering, [
+      'shouldConsolidate',
+      'reply',
+      'file',
+    ]);
+
+    // Valid generated file payload parsed cleanly (including requestedPdf flag).
+    const rFile = await adapter.respond({ ...base, checkMemory: true, allowFile: true, maxOutputTokens: 16_384 });
+    assert.equal(rFile.generatedFile?.format, 'xlsx');
+    assert.equal(rFile.generatedFile?.requestedPdf, true);
+    assert.equal(rFile.generatedFile?.sheets?.[0]?.rows[0]?.[0], '00123');
+    assert.equal(rFile.shouldConsolidate, true);
+
+    // MAX_TOKENS with allowFile -> returns truncated=true and NO partial file.
+    const rTrunc = await adapter.respond({ ...base, checkMemory: true, allowFile: true, maxOutputTokens: 16_384 });
+    assert.equal(rTrunc.truncated, true);
+    assert.equal(rTrunc.generatedFile, undefined);
   });
 });
