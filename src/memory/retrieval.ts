@@ -1,10 +1,18 @@
 import type { Config } from '../config.ts';
+import { mediaExtractSummary } from '../domain/media.ts';
 import { estimateTokens, fold } from '../domain/text.ts';
 import type { Intent, StoredMessage } from '../domain/types.ts';
 import { buildFtsQuery, extractTerms } from './search.ts';
 import type { Store, StoredNote } from './store.ts';
 
 const SEARCH_LIMIT = 20;
+/** Dedicated token margin for full extracted media (outside the 6,000-token ordinary conversation budget). */
+const FULL_MEDIA_TOKEN_BUDGET = 24_000;
+
+interface FullMediaBudgetState {
+  fullMediaIds: Set<number>;
+  fullMediaTokens: number;
+}
 
 interface RetrievalInput {
   triggerMessage: StoredMessage;
@@ -23,8 +31,65 @@ export function matchesTopic(text: string, terms: readonly string[]): boolean {
   return terms.some(term => normalized.includes(term));
 }
 
-function body(message: StoredMessage): string {
+function summaryBody(message: StoredMessage): string {
+  const extract = message.isBot ? message.mediaExtract : mediaExtractSummary(message.mediaExtract);
+  return [message.mediaName, message.text, message.transcript, extract].filter(Boolean).join(' ');
+}
+
+function fullBody(message: StoredMessage): string {
   return [message.mediaName, message.text, message.transcript, message.mediaExtract].filter(Boolean).join(' ');
+}
+
+function hasHumanExtract(message: StoredMessage): boolean {
+  return !message.isBot && Boolean(message.mediaExtract?.trim());
+}
+
+/** Single admission & token-accounting gate for promoting an extracted human media item into the dedicated full-media margin. */
+function chargeFullMedia(
+  state: FullMediaBudgetState,
+  m: StoredMessage,
+  prevInContext: StoredMessage | undefined,
+  group: string | undefined,
+  required = false,
+): number | null {
+  if (!hasHumanExtract(m) || state.fullMediaIds.has(m.id)) return 0;
+  const cost = prevInContext
+    ? Math.max(0, estimateTokens(m.mediaExtract) - estimateTokens(hasHumanExtract(prevInContext) ? mediaExtractSummary(prevInContext.mediaExtract) : null))
+    : 14 + estimateTokens(fullBody(m)) + estimateTokens(group);
+  if (!required && state.fullMediaTokens > 0 && state.fullMediaTokens + cost > FULL_MEDIA_TOKEN_BUDGET) return null;
+  state.fullMediaIds.add(m.id);
+  state.fullMediaTokens += cost;
+  return cost;
+}
+
+/** Merges newly extracted or focused media into the retrieved context using the single full-media budget gate. */
+export function mergeFullMedia(
+  ctx: {
+    messages: StoredMessage[];
+    sourceIds: number[];
+    groupNames: Record<string, string>;
+    fullMediaIds: Set<number>;
+    fullMediaTokens: number;
+    estimatedTokens: number;
+  },
+  updatedMessages: readonly StoredMessage[],
+  groups: ReadonlyMap<string, string>,
+  promoteIds?: readonly number[],
+): void {
+  const byId = new Map(ctx.messages.map((m) => [m.id, m]));
+  const promoteSet = promoteIds ? new Set(promoteIds) : null;
+  for (const m of updatedMessages) {
+    const prev = byId.get(m.id);
+    byId.set(m.id, m);
+    if (!ctx.sourceIds.includes(m.id)) ctx.sourceIds.push(m.id);
+    const group = groups.get(m.chatId);
+    if (group) ctx.groupNames[m.chatId] = group;
+    if (!promoteSet || promoteSet.has(m.id)) {
+      const delta = chargeFullMedia(ctx, m, prev, group, false);
+      if (delta !== null && delta > 0) ctx.estimatedTokens += delta;
+    }
+  }
+  ctx.messages = [...byId.values()].sort((a, b) => a.timestamp - b.timestamp || a.id - b.id);
 }
 
 /** Keep the evidence for each note even when the original itself does not need to be quoted. */
@@ -35,20 +100,35 @@ export function retrieveContext(store: Store, cfg: Config['retrieval'], input: R
   const target = targets[0];
   const history = intent !== 'translate';
   const picked = new Map<number, StoredMessage>();
+  const fullState: FullMediaBudgetState = { fullMediaIds: new Set<number>(), fullMediaTokens: 0 };
   const evidence = new Set<number>();
   const memory: string[] = [];
   const groupNames: Record<string, string> = {};
-  let estimatedTokens = 0;
+  let conversationTokens = 0;
 
-  function add(m: StoredMessage | null, required = false) {
-    if (!m || picked.has(m.id) || (!required && m.id === triggerMessage.id) || !readable(m)) return;
+  function add(m: StoredMessage | null, opts: { required?: boolean; fullMedia?: boolean } = {}) {
+    const { required = false, fullMedia = false } = opts;
+    if (!m || (!required && m.id === triggerMessage.id) || !readable(m)) return;
     const group = ice?.groups.get(m.chatId);
-    const cost = 14 + estimateTokens(body(m)) + estimateTokens(group);
-    if (!required && estimatedTokens + cost > cfg.contextTokenBudget) return;
+    const existing = picked.get(m.id);
+    if (existing) {
+      if (fullMedia) chargeFullMedia(fullState, m, existing, group, required);
+      return;
+    }
+    const baseCost = 14 + estimateTokens(summaryBody(m)) + estimateTokens(group);
+    if (!required && conversationTokens + baseCost > cfg.contextTokenBudget) {
+      if (!fullMedia || !hasHumanExtract(m)) return;
+      if (chargeFullMedia(fullState, m, undefined, group, false) === null) return;
+      if (group) groupNames[m.chatId] = group;
+      picked.set(m.id, m);
+      evidence.add(m.id);
+      return;
+    }
     if (group) groupNames[m.chatId] = group;
     picked.set(m.id, m);
-    estimatedTokens += cost;
+    conversationTokens += baseCost;
     evidence.add(m.id);
+    if (fullMedia) chargeFullMedia(fullState, m, m, group, required);
     if (ice && m.isBot) {
       for (const id of store.requestByResponseMessage(m.id)?.sources ?? []) {
         if (store.getMessage(id)?.chatId !== chatId) evidence.add(id);
@@ -56,7 +136,7 @@ export function retrieveContext(store: Store, cfg: Config['retrieval'], input: R
     }
   }
 
-  for (const m of targets) add(m, true);
+  for (const m of targets) add(m, { required: true, fullMedia: true });
   const prior = priorReply && store.requestByResponseMessage(priorReply.id);
 
   const markRelevance = (scope: string, notes: readonly StoredNote[]) =>
@@ -96,9 +176,9 @@ export function retrieveContext(store: Store, cfg: Config['retrieval'], input: R
     if (!sources.every((m): m is StoredMessage => !!m && readable(m))) continue;
     const line = `[${ice?.groups.get(scope) ?? 'conversa'} #${note.sources.join(',#')}] ${note.text}`;
     const cost = estimateTokens(line);
-    if (estimatedTokens + cost > cfg.contextTokenBudget) continue;
+    if (conversationTokens + cost > cfg.contextTokenBudget) continue;
     memory.push(line);
-    estimatedTokens += cost;
+    conversationTokens += cost;
     for (const id of note.sources) evidence.add(id);
     if (history && relevant) originals.push(...sources);
   }
@@ -110,7 +190,7 @@ export function retrieveContext(store: Store, cfg: Config['retrieval'], input: R
   }
   recent.sort((a, b) => b.timestamp - a.timestamp || b.id - a.id);
   for (const m of recent.slice(0, recentLimit)) add(m);
-  for (const hit of hits) add(hit);
+  for (const hit of hits) add(hit, { fullMedia: true });
   for (const m of originals) add(m);
   // An explicit continuation can also require older originals from the previous reply.
   if (prior && (!ice || target)) {
@@ -118,12 +198,23 @@ export function retrieveContext(store: Store, cfg: Config['retrieval'], input: R
   }
 
   if (history) {
-    // Only quoted, previous and forwarded content adds terms beyond the request itself.
-    const extra = targets.filter(m => m.id !== triggerMessage.id || m.isForwarded).flatMap(m => extractTerms(body(m)));
-    if (input.expandedTerms) extra.push(...input.expandedTerms);
-    const localQuery = extra.length ? buildFtsQuery([...terms, ...extra]) : query;
-    if (localQuery) for (const m of store.search(chatId, localQuery, SEARCH_LIMIT)) add(m);
+    const questionQuery = input.expandedTerms?.length ? buildFtsQuery([...terms, ...input.expandedTerms]) : query;
+    if (questionQuery) {
+      for (const m of store.search(chatId, questionQuery, SEARCH_LIMIT)) add(m, { fullMedia: true });
+    }
+    // Only quoted, previous and forwarded content adds terms beyond the request itself (summary only for media).
+    const extra = targets.filter(m => m.id !== triggerMessage.id || m.isForwarded).flatMap(m => extractTerms(summaryBody(m)));
+    const extraQuery = extra.length ? buildFtsQuery(extra) : null;
+    if (extraQuery) for (const m of store.search(chatId, extraQuery, SEARCH_LIMIT)) add(m);
   }
   const messages = [...picked.values()].sort((a, b) => a.timestamp - b.timestamp || a.id - b.id);
-  return { messages, memory, groupNames, sourceIds: [...evidence], estimatedTokens };
+  return {
+    messages,
+    memory,
+    groupNames,
+    sourceIds: [...evidence],
+    fullMediaIds: fullState.fullMediaIds,
+    fullMediaTokens: fullState.fullMediaTokens,
+    estimatedTokens: conversationTokens + fullState.fullMediaTokens,
+  };
 }

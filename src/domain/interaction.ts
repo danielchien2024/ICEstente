@@ -87,7 +87,7 @@ export function classifyInteraction(msg: InboundMessage, opts: ClassifyOptions):
       return isBotRef(ids.jid, bot) || isBotRef(ids.lid ?? undefined, bot);
     })();
 
-  const hasMedia = msg.kind === 'image' || msg.kind === 'document';
+  const hasMedia = msg.kind === 'image' || msg.kind === 'document' || msg.kind === 'video';
 
   if (opts.chatType === 'direct') {
     if (msg.isForwarded) {

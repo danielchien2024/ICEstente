@@ -3,11 +3,13 @@ import type { BudgetDenyReason, BudgetLedger } from '../budget/ledger.ts';
 import { GEMINI_MEDIA_MODEL, GEMINI_MODEL } from '../budget/pricing.ts';
 import type { Config } from '../config.ts';
 import {
+  capMediaExtract,
   classifyMediaAttachment,
   decodeTextMedia,
   isMediaAttachmentKind,
   MAX_DOCUMENT_BYTES,
   MAX_IMAGE_BYTES,
+  mediaExtractSummary,
   resolveMediaSpec,
 } from '../domain/media.ts';
 import { estimateTokens } from '../domain/text.ts';
@@ -17,7 +19,7 @@ import type { Store } from '../memory/store.ts';
 import { callPaid, type PaidWork } from './paid-call.ts';
 import { MediaTooLargeError, type Clock, type LlmPort, type Logger, type MediaSelectionCandidate, type WhatsAppPort } from './ports.ts';
 
-const EXTRACT_MAX_OUTPUT_TOKENS = 2048;
+const EXTRACT_MAX_OUTPUT_TOKENS = 10_240;
 const SELECT_MAX_OUTPUT_TOKENS = 256;
 const MAX_CONTEXTUAL_MEDIA_SELECT = 3;
 export const PENDING_MEDIA_WINDOW_MS = 72 * 60 * 60 * 1000;
@@ -95,25 +97,54 @@ export function initialMediaMeta(msg: InboundMessage, transcriptStatus: Transcri
   };
 }
 
-/** Merges contextually extracted files into the retrieved prompt context in chronological order. */
-export function mergeExtractedContext(
-  ctx: { messages: StoredMessage[]; sourceIds: number[]; groupNames: Record<string, string>; estimatedTokens: number },
-  updatedMessages: readonly StoredMessage[],
-  groups: ReadonlyMap<string, string>,
-): void {
-  const byId = new Map(ctx.messages.map((m) => [m.id, m]));
-  for (const m of updatedMessages) {
-    byId.set(m.id, m);
-    if (!ctx.sourceIds.includes(m.id)) ctx.sourceIds.push(m.id);
-    const group = groups.get(m.chatId);
-    if (group) ctx.groupNames[m.chatId] = group;
-    ctx.estimatedTokens += estimateTokens(m.mediaExtract);
+function readStatusCode(err: unknown, depth = 0): number | null {
+  if (!err || typeof err !== 'object' || depth > 2) return null;
+  const obj = err as Record<string, unknown>;
+  const output = obj['output'] && typeof obj['output'] === 'object' ? (obj['output'] as Record<string, unknown>) : null;
+  const payload = output?.['payload'] && typeof output['payload'] === 'object' ? (output['payload'] as Record<string, unknown>) : null;
+  for (const raw of [obj['status'], obj['statusCode'], output?.['statusCode'], payload?.['statusCode']]) {
+    const n = typeof raw === 'number' ? raw : typeof raw === 'string' && /^\d{3}$/.test(raw) ? Number(raw) : NaN;
+    if (Number.isInteger(n) && n >= 100 && n <= 599) return n;
   }
-  ctx.messages = [...byId.values()].sort((a, b) => a.timestamp - b.timestamp || a.id - b.id);
+  return obj['cause'] ? readStatusCode(obj['cause'], depth + 1) : null;
+}
+
+function sanitizeMediaError(err: unknown, mediaName?: string | null): { httpStatus?: number; error: string } {
+  const statusFromObj = readStatusCode(err);
+  let raw =
+    typeof err === 'string'
+      ? err
+      : err instanceof Error
+        ? err.message
+        : err && typeof err === 'object' && 'message' in err
+          ? String((err as { message: unknown }).message)
+          : String(err ?? 'unknown_error');
+  const code =
+    err && typeof err === 'object' && 'code' in err && typeof (err as { code: unknown }).code === 'string'
+      ? (err as { code: string }).code
+      : null;
+  if (code && !raw.includes(code)) raw = `${code}: ${raw}`;
+  const statusFromText = /(?:\b(?:HTTP(?:\/\d(?:\.\d)?)?|status(?:\s*code)?)\s*[:=]?\s*|\()(4\d\d|5\d\d)\b/i.exec(raw);
+  const httpStatus = statusFromObj ?? (statusFromText ? Number(statusFromText[1]) : null);
+
+  let clean = raw.replace(/[\r\n\t]+/g, ' ');
+  if (mediaName?.trim()) clean = clean.replaceAll(mediaName.trim(), '<file>');
+  clean = clean
+    .replace(/https?:\/\/\S+/gi, '<url>')
+    .replace(/\bAIza[0-9A-Za-z_-]{10,}\b/g, '<key>')
+    .replace(/\b(key|token|apikey|api_key|secret|signature|auth)\s*=\s*[^\s&"',;)]+/gi, '$1=<redacted>')
+    .replace(/\b\d{5,20}@(?:s\.whatsapp\.net|g\.us|lid)\b/gi, '<jid>')
+    .replace(/\b\d{10,15}\b/g, '<num>')
+    .replace(/(^|[\s"'(=:])[A-Za-z]:\\[^\s"',;:)]+/g, '$1<path>')
+    .replace(/(^|[\s"'(=:])\/(?:(?:[\w.-]+\/)+[\w.-]*|(?:tmp|var|etc|opt|home|usr|root|proc|dev|mnt|srv|Users)\b[^\s"',;:)]*)/g, '$1<path>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 160);
+  return { ...(httpStatus !== null ? { httpStatus } : {}), error: clean || 'unknown_error' };
 }
 
 function isPermanentDownloadError(err: unknown): boolean {
-  const status = typeof err === 'object' && err !== null && 'status' in err ? Number((err as { status: unknown }).status) : NaN;
+  const status = readStatusCode(err);
   if (status === 403 || status === 404 || status === 410) return true;
   const msg = err instanceof Error ? err.message : String(err);
   return PERMANENT_DOWNLOAD_RE.test(msg);
@@ -345,7 +376,8 @@ export class MediaExtractor {
       .slice(-6)
       .map((m) => {
         const who = input.formatSender(m);
-        const body = (m.mediaExtract ?? m.transcript ?? m.text ?? '').slice(0, 160);
+        const extract = m.isBot ? m.mediaExtract : mediaExtractSummary(m.mediaExtract);
+        const body = (extract ?? m.transcript ?? m.text ?? '').slice(0, 160);
         return `[#${m.id} | ${who}] ${body}`;
       });
 
@@ -384,7 +416,12 @@ export class MediaExtractor {
       if (step.kind === 'budget_denied') {
         return { status: 'budget_denied', budgetReason: step.reason, updatedMessages: [], extractedIds: [] };
       }
-      this.log.warn('media.select_failed', { requestId: input.requestId, chatId: input.chatId, reason: step.kind });
+      this.log.warn('media.select_failed', {
+        requestId: input.requestId,
+        chatId: input.chatId,
+        reason: step.kind,
+        ...(step.kind === 'llm_error' ? sanitizeMediaError(step.error) : {}),
+      });
       return { status: 'ok', updatedMessages: [], extractedIds: [] };
     }
 
@@ -473,6 +510,7 @@ export class MediaExtractor {
         bytes: msg.mediaBytes,
         transient: !permanent,
         reason: 'download_error',
+        ...sanitizeMediaError(err, msg.mediaName),
       });
       return { message: updated, status: 'failed', reason: 'download_error', transient: !permanent };
     }
@@ -613,7 +651,7 @@ export class MediaExtractor {
             maxOutputTokens: EXTRACT_MAX_OUTPUT_TOKENS,
           }),
       );
-      return this.finishPaidExtract(msg, spec.mimeType, bytes.byteLength, sha256, startedAt, step);
+      return this.finishPaidExtract(msg, spec.mimeType, bytes.byteLength, sha256, startedAt, step, decoded.truncated);
     }
 
     const estInput =
@@ -651,9 +689,11 @@ export class MediaExtractor {
     sha256: string,
     startedAt: number,
     step: Awaited<ReturnType<typeof callPaid<{ extract: string; usage: { inputTokens: number; outputTokens: number; thoughtsTokens?: number }; truncated?: boolean }>>>,
+    inputTruncated = false,
   ): ExtractAttemptResult {
     if (step.ok) {
-      this.store.completeMediaExtract(msg.id, step.output.extract, GEMINI_MEDIA_MODEL, sha256, byteLength);
+      const capped = capMediaExtract(step.output.extract, step.output.truncated === true || inputTruncated);
+      this.store.completeMediaExtract(msg.id, capped.extract, GEMINI_MEDIA_MODEL, sha256, byteLength);
       this.log.info('media.extracted', {
         messageId: msg.id,
         chatId: msg.chatId,
@@ -661,10 +701,10 @@ export class MediaExtractor {
         mimeType,
         bytes: byteLength,
         latencyMs: this.clock.now() - startedAt,
-        truncated: step.output.truncated === true,
+        truncated: capped.truncated,
         ...step.output.usage,
         costMicros: step.costMicros,
-        extract: step.output.extract,
+        extract: capped.extract,
       });
       return { message: this.store.getMessage(msg.id), status: 'done' };
     }
@@ -695,6 +735,7 @@ export class MediaExtractor {
       transient: !permanent,
       possiblyBilled: step.possiblyBilled,
       reason: 'llm_error',
+      ...sanitizeMediaError(step.error, msg.mediaName),
     });
     return { message: updated, status: 'failed', reason: 'llm_error', transient: !permanent };
   }

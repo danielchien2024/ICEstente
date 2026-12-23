@@ -348,10 +348,10 @@ export class Store {
       chatId, beforeId, audience ?? null, audience ?? null, limit).map(toMessage).reverse();
   }
 
-  /** The message a lone mention most likely refers to: last non-bot message with text, audio, or eligible image/document. */
+  /** The message a lone mention most likely refers to: last non-bot message with text or eligible media (excluding textless `other`). */
   findPreviousRelevant(chatId: string, beforeId: number, excludeSenderId: string): StoredMessage | null {
     const eligible =
-      "(kind = 'audio' OR (kind IN ('image', 'document') AND (media_status = 'done' OR (COALESCE(media_status, 'none') = 'none' AND media_ref IS NOT NULL))) OR (text IS NOT NULL AND trim(text) <> ''))";
+      "(kind IN ('audio', 'video') OR (kind IN ('image', 'document') AND (media_status IN ('done', 'skipped', 'failed') OR (COALESCE(media_status, 'none') = 'none' AND media_ref IS NOT NULL))) OR (text IS NOT NULL AND trim(text) <> ''))";
     const r =
       this.get(
         `SELECT * FROM messages WHERE chat_id = ? AND id < ? AND is_bot = 0 AND ${eligible} AND sender_id <> ? ORDER BY ts DESC, id DESC LIMIT 1`,
@@ -419,7 +419,9 @@ export class Store {
       const base = 'documento arquivo anexo document file 文件 文档';
       if (mediaMime === 'application/pdf') kindMarker = `${base} pdf`;
       else if (mediaMime === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') kindMarker = `${base} xlsx excel planilha tabela 表格`;
+      else if (mediaMime === 'application/vnd.ms-excel') kindMarker = `${base} xls excel planilha tabela 表格`;
       else if (mediaMime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') kindMarker = `${base} docx word`;
+      else if (mediaMime === 'application/msword') kindMarker = `${base} doc word`;
       else if (mediaMime === 'text/csv') kindMarker = `${base} csv planilha tabela 表格`;
       else if (mediaMime === 'text/plain') kindMarker = `${base} txt texto`;
       else kindMarker = base;

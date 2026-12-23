@@ -1,6 +1,7 @@
 import type { Config } from '../config.ts';
 import type { BudgetLedger } from '../budget/ledger.ts';
 import { GEMINI_MODEL } from '../budget/pricing.ts';
+import { mediaExtractSummary } from '../domain/media.ts';
 import { estimateTokens } from '../domain/text.ts';
 import type { StoredMessage } from '../domain/types.ts';
 import type { Store, StoredNote } from '../memory/store.ts';
@@ -54,16 +55,20 @@ export class MemoryWorker {
     let next = state.cursor;
     let inputTokens = 300 + estimateTokens(JSON.stringify(state.notes));
     for (const item of delta) {
+      const summaryExtract = item.message.isBot
+        ? item.message.mediaExtract
+        : mediaExtractSummary(item.message.mediaExtract);
       const cost =
         36 +
         estimateTokens(item.message.mediaName) +
         estimateTokens(item.message.text) +
         estimateTokens(item.message.transcript) +
-        estimateTokens(item.message.mediaExtract);
+        estimateTokens(summaryExtract);
       if (messages.length && inputTokens + cost > config.retrieval.contextTokenBudget) break;
       inputTokens += cost;
       next = item.seq;
-      messages.push(auth.contextMessage(item.message));
+      const projected = auth.contextMessage(item.message);
+      messages.push(summaryExtract !== projected.mediaExtract ? { ...projected, mediaExtract: summaryExtract } : projected);
     }
     if (!messages.length) {
       store.saveMemory(scope, state.cursor, state.wanted, state.notes);

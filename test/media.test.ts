@@ -6,7 +6,15 @@ import { PENDING_MEDIA_WINDOW_MS } from '../src/app/media-extractor.ts';
 import { LlmError } from '../src/app/ports.ts';
 import { BudgetLedger } from '../src/budget/ledger.ts';
 import { GEMINI_MEDIA_MODEL, GEMINI_MODEL } from '../src/budget/pricing.ts';
-import { classifyMediaAttachment, decodeTextMedia, MAX_DOCUMENT_BYTES, MAX_IMAGE_BYTES } from '../src/domain/media.ts';
+import {
+  capMediaExtract,
+  classifyMediaAttachment,
+  decodeTextMedia,
+  inferMediaLang,
+  MAX_DOCUMENT_BYTES,
+  MAX_IMAGE_BYTES,
+  mediaExtractSummary,
+} from '../src/domain/media.ts';
 import type { InboundMessage } from '../src/domain/types.ts';
 import { openDatabase } from '../src/memory/database.ts';
 import { buildFtsQuery } from '../src/memory/search.ts';
@@ -207,6 +215,11 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
     assert.equal(csvCall.data, undefined);
     assert.equal(csvCall.textTruncated, true);
     assert.ok(csvCall.textContent?.includes('SKU-1'));
+    assert.ok(
+      store.getMessageByWaId(ICE, 'dm_csv')?.mediaExtract?.includes('[leitura parcial]'),
+      'locally truncated CSV must deterministically append [leitura parcial] even when LLM omits it',
+    );
+    assert.ok(sink.entries().some((e) => e.event === 'media.extracted' && e.mimeType === 'text/csv' && e.truncated === true));
 
     // 5. Privacy check: with LOG_MESSAGE_CONTENT=false, logs must NEVER leak fileName, caption, or extract!
     const allLogs = sink.lines.join('\n');
@@ -769,5 +782,171 @@ describe('Stage 1 media extraction & contextual selection (offline)', () => {
     assert.equal(rPdfAgain.status, 'replied');
     assert.match(wa.sent.at(-1)!.text, /12 MB/);
     assert.equal(wa.mediaDownloadCalls, downloadsBefore);
+  });
+
+  it('extracts up to 10,240 tokens / 30k chars, keeps full content outside 6k chat cap for targets/FTS/selection, and sends only summary to background/memory', async () => {
+    const over = capMediaExtract('Resumo curto\n---\n' + 'A'.repeat(30_500));
+    assert.equal(over.truncated, true);
+    assert.ok(over.extract.length <= 30_000 + '\n[leitura parcial]'.length);
+    assert.ok(over.extract.endsWith('[leitura parcial]'));
+    assert.equal(capMediaExtract('Resumo\n---\nCorpo completo', false).extract.includes('[leitura parcial]'), false);
+
+    // Small conversation budget (600 tokens) proves full media uses its dedicated margin outside ordinary conversation budget.
+    const { engine, wa, llm, store, clock, groupId } = setupMedia({ CONTEXT_TOKEN_BUDGET: '600' });
+    const fullExtract =
+      'Resumo: Contrato de fornecimento Lote 77 (US$ 12.000, entrega 30/12).\n---\n' +
+      'Cláusula 1: Objeto padrão.\n' +
+      'Cláusula 19: Penalidade específica K99Z-ALPHA de 2% por dia útil.\n' +
+      'X'.repeat(8000);
+    const pdfBytes = new Uint8Array([37, 80, 68, 70, 7, 7]);
+    wa.mediaFiles.set('ref_full_pdf', { bytes: pdfBytes, mimeType: 'application/pdf' });
+    llm.onExtractMedia = async (input) => {
+      assert.equal(input.maxOutputTokens, 10_240);
+      return { extract: fullExtract, usage: { inputTokens: 1500, outputTokens: 2800, thoughtsTokens: 400 } };
+    };
+
+    // 1. Direct target gets FULL content (and memory consolidation gets ONLY the short summary!).
+    await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_full_pdf',
+      kind: 'document',
+      text: '@ICEstente explica o contrato',
+      media: { mimeType: 'application/pdf', fileName: 'Contrato_77.pdf', fileBytes: pdfBytes.byteLength, mediaRef: 'ref_full_pdf' },
+      timestamp: clock.now(),
+    }));
+    const targetCall = llm.respondCalls.at(-1)!;
+    assert.ok(targetCall.targets[0]?.mediaExtract?.includes('K99Z-ALPHA'), 'direct target must receive full extract');
+    await engine.memory.idle();
+    const memMsg = llm.consolidateCalls.at(-1)?.messages.find((m) => m.waId === 'g_full_pdf');
+    assert.equal(memMsg?.mediaExtract, mediaExtractSummary(fullExtract), 'memory consolidation must receive summary only');
+    assert.equal(memMsg?.mediaExtract?.includes('K99Z-ALPHA'), false);
+
+    // 2. Unrelated background question sees ONLY the short summary (never the 8k body).
+    await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_bg_chat',
+      sender: { jid: AUTH, phone: '5511999991111' },
+      text: 'Confirmado o almoço às 12h.',
+      timestamp: clock.now() + 1000,
+    }));
+    await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_unrelated_q',
+      sender: { jid: AUTH, phone: '5511999991111' },
+      text: '@ICEstente que horas é o almoço?',
+      timestamp: clock.now() + 2000,
+    }));
+    const bgDoc = llm.respondCalls.at(-1)!.context.find((m) => m.waId === 'g_full_pdf');
+    assert.equal(bgDoc?.mediaExtract, mediaExtractSummary(fullExtract), 'background history must keep summary only');
+    assert.equal(bgDoc?.mediaExtract?.includes('K99Z-ALPHA'), false);
+
+    // 3. Question matching a term inside the full body via FTS promotes FULL content outside the 600-token chat budget!
+    await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_fts_q',
+      sender: { jid: AUTH, phone: '5511999991111' },
+      text: '@ICEstente o que diz sobre K99Z-ALPHA?',
+      timestamp: clock.now() + 3000,
+    }));
+    const ftsCall = llm.respondCalls.at(-1)!;
+    const ftsDoc = ftsCall.context.find((m) => m.waId === 'g_full_pdf');
+    assert.ok(ftsDoc?.mediaExtract?.includes('K99Z-ALPHA'), 'FTS hit must promote full extract');
+    assert.ok(ftsCall.context.some((m) => m.waId === 'g_bg_chat'), 'ordinary conversation must remain intact in its own budget');
+    assert.ok(store.search(groupId, buildFtsQuery(['K99Z-ALPHA'])!, 5).some((m) => m.waId === 'g_full_pdf'));
+  });
+
+  it('supports native .doc/.xls, infers captionless targetLang, handles Baileys output.statusCode, and logs sanitized media errors', async () => {
+    const { engine, wa, llm, store, clock, sink, groupId } = setupMedia();
+
+    // 1. .doc and .xls normalize cleanly from generic MIME with 12 MB cap and inline delivery.
+    for (const [ext, expectedMime] of [
+      ['.doc', 'application/msword'],
+      ['.xls', 'application/vnd.ms-excel'],
+    ] as const) {
+      const ok = classifyMediaAttachment('document', 'application/octet-stream', `Legacy${ext}`, MAX_DOCUMENT_BYTES);
+      assert.equal(ok.supported, true);
+      if (ok.supported) {
+        assert.equal(ok.spec.mimeType, expectedMime);
+        assert.equal(ok.spec.delivery, 'inline');
+      }
+      assert.deepEqual(classifyMediaAttachment('document', expectedMime, `Big${ext}`, MAX_DOCUMENT_BYTES + 1), {
+        supported: false, reason: 'too_large', maxMb: 12, mimeType: expectedMime,
+      });
+    }
+
+    // 2. Captionless Chinese .doc (generic filename) infers zh from body after `---` -> lone @bot flips to pt!
+    const docBytes = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 1, 2]);
+    wa.mediaFiles.set('ref_legacy_doc', { bytes: docBytes, mimeType: 'application/octet-stream' });
+    llm.onExtractMedia = async (input) => {
+      assert.equal(input.mimeType, 'application/msword');
+      return {
+        extract: 'Resumo em português sobre contrato chinês.\n---\n甲方：深圳科技有限公司\n第一条：交货日期为周五。',
+        usage: { inputTokens: 800, outputTokens: 200 },
+      };
+    };
+    await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_zh_doc',
+      kind: 'document',
+      text: undefined,
+      media: { mimeType: 'application/octet-stream', fileName: 'DOC-20261221-WA0001.doc', fileBytes: docBytes.byteLength, mediaRef: 'ref_legacy_doc' },
+      timestamp: clock.now(),
+    }));
+    const rFlip = await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_flip_pt',
+      sender: { jid: '8613800138000@s.whatsapp.net', phone: '8613800138000' },
+      text: '@ICEstente',
+      quoted: { messageId: 'g_zh_doc' },
+      timestamp: clock.now() + 1000,
+    }));
+    assert.equal(rFlip.status, 'replied');
+    if (rFlip.status === 'replied') assert.equal(rFlip.responseLang, 'pt');
+
+    // Filename fallback infers language while ignoring generic camera/WhatsApp names.
+    assert.equal(inferMediaLang(null, '采购合同_2026.zip'), 'zh');
+    assert.equal(inferMediaLang(null, 'Planilha_Fretes.zip'), 'pt');
+    assert.equal(inferMediaLang(null, 'DOC-20261221-WA0001.pdf'), 'und');
+
+    // 3. Incompatible/protected .xls LLM 400 error clears media_ref, preserves MIME/HTTP tokens while redacting secrets/paths/filenames, and guides saving as .docx/.xlsx/.pdf.
+    const xlsBytes = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 9, 9]);
+    wa.mediaFiles.set('ref_bad_xls', { bytes: xlsBytes, mimeType: 'application/vnd.ms-excel' });
+    llm.onExtractMedia = async () => {
+      throw new LlmError(
+        'HTTP/1.1 400 unsupported application/vnd.ms-excel at /var/lib/sinobridge/tmp/Segredo_Financeiro.xls key=AIzaSySecretToken123456',
+        { retryable: false, possiblyBilled: false },
+      );
+    };
+    const rBadXls = await engine.onMessage(dmIceMsg('dm_bad_xls', {
+      kind: 'document',
+      text: undefined,
+      media: { mimeType: 'application/vnd.ms-excel', fileName: 'Segredo_Financeiro.xls', fileBytes: xlsBytes.byteLength, mediaRef: 'ref_bad_xls' },
+      timestamp: clock.now() + 2000,
+    }));
+    assert.equal(rBadXls.status, 'failed');
+    assert.equal(store.getMessageByWaId(ICE, 'dm_bad_xls')?.mediaRef, null);
+    assert.match(wa.sent.at(-1)!.text, /\.docx.*\.xlsx.*\.pdf/);
+
+    // 4. Baileys Boom error with output.statusCode=404 (without top-level .status or "404" in message) clears media_ref and logs sanitized httpStatus/error.
+    const boom404 = Object.assign(new Error('Media fetch failed at https://mmg.whatsapp.net/secret/token=abc for Segredo_404.pdf'), {
+      output: { statusCode: 404 },
+    });
+    wa.mediaDownloadErrors.set('ref_boom_404', boom404);
+    const rBoom = await engine.onMessage(dmIceMsg('dm_boom_404', {
+      kind: 'document',
+      text: undefined,
+      media: { mimeType: 'application/pdf', fileName: 'Segredo_404.pdf', fileBytes: 500, mediaRef: 'ref_boom_404' },
+      timestamp: clock.now() + 3000,
+    }));
+    assert.equal(rBoom.status, 'failed');
+    assert.equal(store.getMessageByWaId(ICE, 'dm_boom_404')?.mediaStatus, 'failed');
+    assert.equal(store.getMessageByWaId(ICE, 'dm_boom_404')?.mediaRef, null, 'Baileys output.statusCode=404 must clear media_ref');
+
+    const failLogs = sink.entries().filter((e) => e.event === 'media.extract_failed');
+    const xlsFail = failLogs.find((e) => e.reason === 'llm_error' && e.httpStatus === 400);
+    assert.ok(xlsFail && typeof xlsFail.error === 'string');
+    assert.ok(xlsFail.error.includes('HTTP/1.1'), 'must preserve HTTP/1.1');
+    assert.ok(xlsFail.error.includes('application/vnd.ms-excel'), 'must preserve MIME slash');
+    assert.ok(xlsFail.error.includes('<path>') && xlsFail.error.includes('key=<redacted>'));
+    assert.ok(failLogs.some((e) => e.reason === 'download_error' && e.httpStatus === 404 && typeof e.error === 'string'));
+    const serialized = JSON.stringify(failLogs);
+    assert.equal(serialized.includes('Segredo_Financeiro.xls'), false);
+    assert.equal(serialized.includes('Segredo_404.pdf'), false);
+    assert.equal(serialized.includes('AIzaSySecretToken'), false);
+    assert.equal(serialized.includes('mmg.whatsapp.net'), false);
   });
 });

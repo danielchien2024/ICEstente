@@ -6,10 +6,10 @@ import type { Config } from '../config.ts';
 import { callPaid } from './paid-call.ts';
 import { classifyInteraction, resolveResponseLang } from '../domain/interaction.ts';
 import { detectFileGenerationIntent, FILE_GEN_MAX_OUTPUT_TOKENS } from '../domain/file-gen.ts';
-import { isMediaAttachmentKind } from '../domain/media.ts';
+import { inferMediaLang, isMediaAttachmentKind, mediaExtractSummary } from '../domain/media.ts';
 import { detectLang, estimateTokens, fold, truncate } from '../domain/text.ts';
-import type { InboundCall, InboundMessage, Intent, Lang, StoredMessage, TargetRef, TranscriptStatus } from '../domain/types.ts';
-import { matchesTopic, retrieveContext } from '../memory/retrieval.ts';
+import type { DetectedLang, InboundCall, InboundMessage, Intent, Lang, StoredMessage, TargetRef, TranscriptStatus } from '../domain/types.ts';
+import { matchesTopic, mergeFullMedia, retrieveContext } from '../memory/retrieval.ts';
 import { extractTerms } from '../memory/search.ts';
 import type { ChatStatus, RequestStatus, Store } from '../memory/store.ts';
 import {
@@ -24,7 +24,7 @@ import {
 } from '../ops/replies.ts';
 import { AuthService, type ParticipantChange } from './auth-service.ts';
 import { finalizeGeneratedFileReply, type BuiltGeneratedFile } from './file-generator.ts';
-import { initialMediaMeta, MediaExtractor, mergeExtractedContext } from './media-extractor.ts';
+import { initialMediaMeta, MediaExtractor } from './media-extractor.ts';
 import { type Clock, type LlmPort, type Logger, type RespondOutput, type WhatsAppPort } from './ports.ts';
 import { Transcriber } from './transcriber.ts';
 
@@ -59,10 +59,21 @@ type MemoryAction =
   | { mode: 'activate'; scope: string; extraIds: readonly number[] }
   | { mode: 'seen'; ownOnly: boolean };
 
-function isUnsupportedMedia(m: StoredMessage): boolean {
-  if (m.kind === 'text' || m.kind === 'audio') return false;
-  if (m.text?.trim() || m.mediaExtract) return false;
-  return m.kind === 'video' || m.kind === 'other' || m.mediaStatus === 'skipped';
+function isUnsupportedMedia(m: StoredMessage, triggerId: number): boolean {
+  if (m.kind === 'text' || m.kind === 'audio' || m.mediaExtract) return false;
+  const unsupported = m.kind === 'video' || m.kind === 'other' || m.mediaStatus === 'skipped';
+  if (!unsupported) return false;
+  const isOwnTrigger = m.id === triggerId && !m.isForwarded;
+  return isOwnTrigger || !m.text?.trim();
+}
+
+function inferMessageLang(m: StoredMessage): DetectedLang {
+  if (m.transcriptLang === 'pt' || m.transcriptLang === 'zh') return m.transcriptLang;
+  if (m.lang === 'pt' || m.lang === 'zh') return m.lang;
+  if (m.kind === 'image' || m.kind === 'document' || m.kind === 'video') {
+    return inferMediaLang(m.mediaExtract, m.mediaName);
+  }
+  return 'und';
 }
 
 interface PendingForwardBatch {
@@ -492,14 +503,19 @@ export class SinoBridgeEngine {
     let targets = (isBatch ? batchTargetIds.map(id => this.store.getMessage(id)) : [single])
       .filter((m): m is StoredMessage => !!m && m.chatId === msg.chatId);
     // A spoken or attached-media reply has both a quoted message and a new request payload.
-    if (!isBatch && targetRef.kind === 'quoted' && (msg.kind === 'audio' || isMediaAttachmentKind(msg.kind)) && !msg.isForwarded) {
+    if (
+      !isBatch &&
+      targetRef.kind === 'quoted' &&
+      (msg.kind === 'audio' || isMediaAttachmentKind(msg.kind) || msg.kind === 'video') &&
+      !msg.isForwarded
+    ) {
       targets.push(triggerMessage);
     }
 
     // Ensure target audio(s) are transcribed once (reusing stored transcripts & SHA-256 cache).
     let skippedAudioCount = 0;
     let failedAudioCount = 0;
-    const langInput = { intent, instruction, chatType: msg.chatType, dmLang: this.config.dmLang };
+    const baseLangInput = { intent, instruction, chatType: msg.chatType, dmLang: this.config.dmLang };
 
     for (let i = 0; i < targets.length; i++) {
       const item = targets[i]!;
@@ -515,13 +531,28 @@ export class SinoBridgeEngine {
       targets[i] = tr.message ?? item;
       if (tr.status === 'done') continue;
       if (tr.status === 'deferred_budget' && tr.budgetReason) {
-        const responseLang = resolveResponseLang({ ...langInput, requesterProfile: this.store.getProfile(senderId), targetLang: null });
+        const responseLang = resolveResponseLang({ ...baseLangInput, requesterProfile: this.store.getProfile(senderId), targetLang: null });
         await this.maybeSendBudgetNotice(msg.chatId, responseLang, tr.budgetReason, msg.messageId);
         return finish('denied', tr.budgetReason, { targetMessageId: targets[i]!.id, responseLang });
       } else {
         failedAudioCount++;
       }
     }
+
+    // Own non-forwarded voice acts as the effective user instruction; forwarded audio stays strictly a content target.
+    const transcribedTrigger = targets.find((m) => m.id === triggerId) ?? (triggerMessage.kind === 'audio' ? triggerMessage : null);
+    const triggerAudioSkipped = triggerMessage.kind === 'audio' && transcribedTrigger?.transcriptStatus === 'skipped';
+    const triggerAudioFailed = triggerMessage.kind === 'audio' && !transcribedTrigger?.transcript;
+    const voice =
+      !msg.isForwarded && triggerMessage.kind === 'audio'
+        ? (transcribedTrigger?.transcript?.trim() || null)
+        : null;
+    const effectiveInstruction = instruction || voice || '';
+    const effectiveIntent: Intent = voice && !instruction && intent === 'explain' ? 'ask' : intent;
+    if (voice) {
+      targets = targets.filter((t) => t.id !== triggerId);
+    }
+    const langInput = { intent: effectiveIntent, instruction: effectiveInstruction, chatType: msg.chatType, dmLang: this.config.dmLang };
 
     // Extract directly targeted images/documents on demand via gemini-4-neon (1 at a time, SHA-256 cached).
     const directMedia = await this.media.extractTargets(targets, work, () => this.auth.isChatAuthorized(msg.chatId));
@@ -536,10 +567,8 @@ export class SinoBridgeEngine {
       return finish('denied', directMedia.budgetDenied, { targetMessageId: targets[0]?.id ?? null, responseLang });
     }
 
-    // A voice request is already a prompt target. Use its transcript for lookup and language detection.
-    const voice = !msg.isForwarded && targets.find(m => m.id === triggerId)?.transcript;
-    const queryText = instruction || voice || '';
-    const localOnly = !msg.quoted && (intent === 'translate' || msg.isForwarded);
+    const queryText = effectiveInstruction;
+    const localOnly = !msg.quoted && (effectiveIntent === 'translate' || msg.isForwarded);
     const eligible = privateIce && !localOnly ? await this.auth.iceGroups() : [];
     const question = fold(queryText);
     const named = eligible.filter(({ name }) => name &&
@@ -549,23 +578,23 @@ export class SinoBridgeEngine {
 
     targets = targets.filter(readable).map(m => this.auth.contextMessage(m));
     const targetUnavailable = (targetRef.kind === 'quoted' || targetRef.kind === 'previous') && !targets.some(m => m.id === single?.id);
-    const safeFallback = targetUnavailable && !single ? this.quotedFallback(msg, intent) : null;
+    const safeFallback = targetUnavailable && !single ? this.quotedFallback(msg, effectiveIntent) : null;
 
     // A recent reply gives an implicit follow-up its original conversation.
-    const implicit = !msg.quoted && ((intent === 'ask' && !targets.length) ||
-      (intent === 'explain' && !instruction && targetRef.kind === 'previous'));
+    const implicit = !msg.quoted && ((effectiveIntent === 'ask' && !targets.length) ||
+      (effectiveIntent === 'explain' && !effectiveInstruction && targetRef.kind === 'previous'));
     const priorReply = implicit
-      ? this.store.recentBefore(msg.chatId, triggerId, intent === 'ask' ? 2 : 1)
+      ? this.store.recentBefore(msg.chatId, triggerId, effectiveIntent === 'ask' ? 2 : 1)
           .findLast(m => m.isBot && triggerMessage.timestamp - m.timestamp <= FOLLOW_UP_WINDOW_MS && readable(m))
       : targets.find(m => m.isBot);
 
     const primaryTarget = targets[0] ?? null;
     const isSelfInline =
-      targetRef.kind === 'self' && instruction !== '' && primaryTarget?.id === triggerMessage.id && triggerMessage.kind === 'text';
+      targetRef.kind === 'self' && effectiveInstruction !== '' && primaryTarget?.id === triggerMessage.id && triggerMessage.kind === 'text';
     const targetLang = isSelfInline
-      ? detectLang(instruction)
+      ? detectLang(effectiveInstruction)
       : primaryTarget
-        ? (targets.map((t) => t.transcriptLang ?? t.lang).find((l) => l === 'pt' || l === 'zh') ?? primaryTarget.lang)
+        ? (targets.map(inferMessageLang).find((l) => l === 'pt' || l === 'zh') ?? inferMessageLang(primaryTarget))
         : detectLang(safeFallback);
     const requesterProfile = this.store.getProfile(senderId);
     const responseLang = resolveResponseLang({ ...langInput, instruction: queryText, requesterProfile, targetLang });
@@ -590,7 +619,7 @@ export class SinoBridgeEngine {
       });
     }
 
-    if (queryText === '' && targets.length > 0 && targets.every(isUnsupportedMedia)) {
+    if (targets.length > 0 && targets.every((t) => isUnsupportedMedia(t, triggerId))) {
       return this.finishWithReply({
         ...reply,
         text: unsupportedMediaReply(responseLang),
@@ -605,7 +634,11 @@ export class SinoBridgeEngine {
       directMedia.failedCount > 0 &&
       targets.every((t) => isMediaAttachmentKind(t.kind) && !t.mediaExtract)
     ) {
-      const sent = await this.sendAndStoreReply(msg.chatId, mediaUnavailableReply(responseLang), msg.messageId);
+      const sent = await this.sendAndStoreReply(
+        msg.chatId,
+        mediaUnavailableReply(responseLang, targets.some((t) => t.kind === 'document')),
+        msg.messageId,
+      );
       if (sent.status === 'unauthorized') return finish('denied', this.unauthorizedReason(), { targetMessageId: primaryTarget?.id ?? null, responseLang });
       return finish('failed', 'media_extract_failed', {
         targetMessageId: primaryTarget?.id ?? null,
@@ -615,23 +648,20 @@ export class SinoBridgeEngine {
     }
 
     // Skip generation for unavailable audio.
-    const triggerAudioSkipped = targets.some((t) => t.id === triggerId && t.kind === 'audio' && t.transcriptStatus === 'skipped');
-    if (targets.length > 0 && (skippedAudioCount === targets.length || triggerAudioSkipped)) {
+    if (triggerAudioSkipped || (targets.length > 0 && skippedAudioCount === targets.length)) {
       const skipReason = this.config.audio.mode === 'off' ? 'disabled' : 'too_long';
       return this.finishWithReply({
         ...reply,
         text: audioUnavailableReply(responseLang, skipReason),
         reason: `audio_${skipReason}`,
-        sources: targets.map((t) => t.id),
+        sources: targets.length ? targets.map((t) => t.id) : [triggerId],
         costMicros: work.costMicros,
       });
     }
 
-    const triggerAudioFailed = targets.some((t) => t.id === triggerId && t.kind === 'audio' && !t.transcript);
     if (
-      targets.length > 0 &&
       failedAudioCount > 0 &&
-      (triggerAudioFailed || (instruction === '' && targets.every((t) => t.kind === 'audio' && !t.transcript)))
+      (triggerAudioFailed || (effectiveInstruction === '' && targets.length > 0 && targets.every((t) => t.kind === 'audio' && !t.transcript)))
     ) {
       const sent = await this.sendAndStoreReply(msg.chatId, audioUnavailableReply(responseLang, 'unavailable'), msg.messageId);
       if (sent.status === 'unauthorized') return finish('denied', this.unauthorizedReason(), { targetMessageId: primaryTarget?.id ?? null, responseLang });
@@ -649,7 +679,7 @@ export class SinoBridgeEngine {
     let expandedTerms: string[] = [];
     const needsExpansion =
       msg.chatType === 'group' &&
-      intent === 'ask' &&
+      effectiveIntent === 'ask' &&
       targets.length === 0 &&
       !priorReply &&
       terms.length > 0 &&
@@ -663,10 +693,10 @@ export class SinoBridgeEngine {
           task: 'expand',
           model,
           passive: false,
-          estimate: { inputTokens: estimateTokens(instruction) + 150, outputTokens: expandMaxOutput },
+          estimate: { inputTokens: estimateTokens(effectiveInstruction) + 150, outputTokens: expandMaxOutput },
           ref: `exp:${requestId}`,
         },
-        () => this.llm.expandQuery({ text: instruction, lang: responseLang, model, maxOutputTokens: expandMaxOutput }),
+        () => this.llm.expandQuery({ text: effectiveInstruction, lang: responseLang, model, maxOutputTokens: expandMaxOutput }),
       );
       if (!exp.ok && exp.kind === 'unauthorized') {
         return finish('denied', this.unauthorizedReason(), { targetMessageId: primaryTarget?.id ?? null, responseLang });
@@ -685,12 +715,13 @@ export class SinoBridgeEngine {
     }
 
     const ctx = retrieveContext(this.store, this.config.retrieval, {
-      triggerMessage, intent, targets, priorReply, notes, terms, expandedTerms, readable,
+      triggerMessage, intent: effectiveIntent, targets, priorReply, notes, terms, expandedTerms, readable,
       ice: privateIce && this.config.iceId ? { id: this.config.iceId, groups, named: named.map(g => g.id) } : undefined,
     });
 
     // Contextual media selection & extraction for unquoted questions (max 3 files, strictly ICE-isolated).
-    if (!msg.quoted && !msg.isForwarded && intent !== 'translate' && queryText !== '' && !targets.some((t) => isMediaAttachmentKind(t.kind))) {
+    let contextualExtractedDocs = false;
+    if (!msg.quoted && !msg.isForwarded && effectiveIntent !== 'translate' && queryText !== '' && !targets.some((t) => isMediaAttachmentKind(t.kind))) {
       const contextual = await this.media.selectAndExtractContextual({
         requestId,
         chatId: msg.chatId,
@@ -718,15 +749,74 @@ export class SinoBridgeEngine {
         return finish('denied', contextual.budgetReason, { targetMessageId: primaryTarget?.id ?? null, responseLang });
       }
       if (contextual.updatedMessages.length > 0) {
-        mergeExtractedContext(ctx, contextual.updatedMessages, groups);
+        mergeFullMedia(ctx, contextual.updatedMessages, groups, contextual.extractedIds);
+        contextualExtractedDocs = contextual.updatedMessages.some((m) => m.kind === 'document' && m.mediaStatus === 'done');
         for (const id of contextual.extractedIds) extractedIds.push(id);
+      }
+    }
+
+    const priorReq = priorReply ? this.store.requestByResponseMessage(priorReply.id) : null;
+    const priorTargetMsg = priorReq?.targetMessageId ? this.store.getMessage(priorReq.targetMessageId) : null;
+    const directReplyToBot = Boolean(priorReply && targets.some((m) => m.isBot && m.id === priorReply.id));
+    const replyToBotDocument = Boolean(
+      (priorReply?.isBot && priorReply.kind === 'document' && readable(priorReply)) ||
+      targets.some((m) => m.isBot && m.kind === 'document'),
+    );
+    const prevFocusedDoc = (() => {
+      if (msg.quoted || targetRef.kind !== 'none' || targets.length > 0) return null;
+      const prev = this.store.findPreviousRelevant(msg.chatId, triggerId, senderId);
+      if (prev && prev.kind === 'document' && prev.mediaStatus !== 'skipped' && readable(prev)) return prev;
+      const last = this.store.recentBefore(msg.chatId, triggerId, 1)[0] ?? null;
+      if (last && !last.isBot && last.kind === 'document' && last.mediaStatus !== 'skipped' && readable(last)) return last;
+      return null;
+    })();
+    const focusedDocs: StoredMessage[] = [];
+    const seenFocused = new Set<number>();
+    const pushFocused = (doc: StoredMessage | null) => {
+      if (!doc || seenFocused.has(doc.id) || doc.kind !== 'document' || doc.mediaStatus === 'skipped' || !readable(doc)) return;
+      seenFocused.add(doc.id);
+      focusedDocs.push(doc);
+    };
+    pushFocused(priorTargetMsg);
+    pushFocused(prevFocusedDoc);
+    if ((replyToBotDocument || directReplyToBot) && priorReq) {
+      const priorSourceDocs = priorReq.sources
+        .map((id) => this.store.getMessage(id))
+        .filter((src): src is StoredMessage => Boolean(src && !src.isBot && src.kind === 'document' && src.mediaExtract && src.mediaStatus !== 'skipped' && readable(src)))
+        .sort((a, b) => b.timestamp - a.timestamp || b.id - a.id);
+      for (const doc of priorSourceDocs) pushFocused(doc);
+    }
+
+    const hasDocument =
+      replyToBotDocument ||
+      targets.some((m) => m.kind === 'document') ||
+      contextualExtractedDocs ||
+      ctx.messages.some((m) => m.kind === 'document' && ctx.fullMediaIds.has(m.id)) ||
+      focusedDocs.length > 0;
+
+    const fileIntent =
+      !msg.isForwarded && effectiveIntent !== 'translate' && queryText !== ''
+        ? detectFileGenerationIntent(queryText, { hasDocument, replyToBotDocument })
+        : { active: false, requestedCsv: false };
+
+    // When generating/translating/revising a focused document, ensure its full extract enters context (outside the 6k chat cap).
+    if (fileIntent.active && focusedDocs.length > 0) {
+      const fullFocused = focusedDocs.filter((d) => !d.isBot && Boolean(d.mediaExtract));
+      if (fullFocused.length > 0) {
+        mergeFullMedia(ctx, fullFocused, groups, fullFocused.map((d) => d.id));
       }
     }
 
     const evidenceAuthorized = privateIce
       ? () => this.auth.canUseIceSources(msg.chatId, groups, ctx.sourceIds)
       : () => this.auth.isChatAuthorized(msg.chatId);
-    const context = ctx.messages.map(m => this.auth.contextMessage(m));
+    const context = ctx.messages.map((m) => {
+      const projected = this.auth.contextMessage(m);
+      if (!projected.isBot && projected.mediaExtract && !ctx.fullMediaIds.has(projected.id)) {
+        return { ...projected, mediaExtract: mediaExtractSummary(projected.mediaExtract) };
+      }
+      return projected;
+    });
     const requesterName = requesterIsIce ? 'ICE' :
       msg.senderName ??
       requesterProfile?.displayName ??
@@ -734,19 +824,14 @@ export class SinoBridgeEngine {
       null;
 
     const promptTargets = isSelfInline
-      ? targets.map((m) => (m.id === triggerId ? { ...m, text: instruction } : m))
+      ? targets.map((m) => (m.id === triggerId ? { ...m, text: effectiveInstruction } : m))
       : targets;
-
-    const fileIntent =
-      !msg.isForwarded && intent !== 'translate' && queryText !== ''
-        ? detectFileGenerationIntent(queryText)
-        : { active: false, requestedCsv: false };
 
     // Generate response through centralized auth + budget boundary with bounded retries and truncation recovery.
     const estimatedInput =
       PROMPT_OVERHEAD_TOKENS +
       ctx.estimatedTokens +
-      estimateTokens(instruction) +
+      estimateTokens(effectiveInstruction) +
       estimateTokens(safeFallback);
     let respondMaxOutput = fileIntent.active ? FILE_GEN_MAX_OUTPUT_TOKENS : 2048;
 
@@ -766,8 +851,8 @@ export class SinoBridgeEngine {
             chatId: msg.chatId,
             chatType: msg.chatType,
             chatName: privateIce ? 'ICE' : msg.chatName ?? this.store.getChat(msg.chatId)?.name ?? null,
-            intent,
-            instruction,
+            intent: effectiveIntent,
+            instruction: effectiveInstruction,
             responseLang,
             requesterName,
             targets: promptTargets,
@@ -852,7 +937,7 @@ export class SinoBridgeEngine {
       this.log.info('request.replied', {
         requestId,
         chatId: msg.chatId,
-        intent,
+        intent: effectiveIntent,
         responseLang,
         targetCount: targets.length,
         sourceCount: ctx.sourceIds.length,

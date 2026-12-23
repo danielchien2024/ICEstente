@@ -136,10 +136,16 @@ describe('Stage 2 on-demand file generation (offline)', () => {
       'por favor, planilha de preços dos containers',
       'quero uma planilha com os custos',
       'me manda um relatório do embarque',
+      'me manda o arquivo',
+      'me manda a planilha de custos',
+      'manda pra mim o documento',
       'quero isso em excel',
       'preciso em pdf',
       '帮我做一个Excel表格汇总运费',
       '帮我一份表格',
+      '发给我一份表格',
+      '发给我这个文档',
+      '把表格发给我',
       '生成一份装箱单',
       '导出',
       '导出成CSV',
@@ -151,6 +157,7 @@ describe('Stage 2 on-demand file generation (offline)', () => {
       'draft a report document for the client',
       'send as a file',
       'send me a spreadsheet',
+      'send me the spreadsheet',
       'please, a packing list for order 14',
       'put this into a spreadsheet',
       'build a sheet of SKUs',
@@ -174,6 +181,7 @@ describe('Stage 2 on-demand file generation (offline)', () => {
       'did Wei send the packing list yet?',
       'pode enviar o arquivo que o fornecedor mandou?',
       '他发了一份文件说了什么？',
+      '他把文件发给我了，里面写什么？',
       'vamos exportar os contêineres na sexta',
       'when do we export the next batch to Santos?',
       'pdf do contrato chegou errado, avisa o Wei',
@@ -182,9 +190,28 @@ describe('Stage 2 on-demand file generation (offline)', () => {
       'invoice 14 veio com valor errado',
       'planilha da alfândega tem erro na linha 3',
       '文件里写的交期是周五',
+      '发给我中文版',
+      'me manda em português',
+      'corrige a cláusula 3',
     ];
     for (const q of negatives) {
       assert.equal(detectFileGenerationIntent(q).active, false, `unexpected active for "${q}"`);
+    }
+
+    // With document in focus: natural language-version/translation requests activate; pinpoint questions stay false.
+    for (const q of ['发给我中文版', '给我葡语版', 'me manda em português', 'versão em chinês', 'me manda traduzido', 'traduz completo', 'send me the Portuguese version']) {
+      assert.equal(detectFileGenerationIntent(q, { hasDocument: true }).active, true, `expected active with doc in focus for "${q}"`);
+    }
+    for (const q of ['qual o prazo na cláusula 3?', '第3条写了什么？', 'traduz a cláusula 3']) {
+      assert.equal(detectFileGenerationIntent(q, { hasDocument: true }).active, false, `unexpected active with doc in focus for "${q}"`);
+    }
+
+    // Replying to bot-generated document: revision/adjustment requests activate; reading questions stay false.
+    for (const q of ['corrige a cláusula 3', 'adiciona coluna de imposto', '改一下第3条', 'update the total']) {
+      assert.equal(detectFileGenerationIntent(q, { replyToBotDocument: true }).active, true, `expected active on bot doc revision for "${q}"`);
+    }
+    for (const q of ['Qual era o SKU daquela planilha?', '第2行是什么意思？']) {
+      assert.equal(detectFileGenerationIntent(q, { replyToBotDocument: true }).active, false, `unexpected active on bot doc question for "${q}"`);
     }
 
     assert.equal(detectFileGenerationIntent('exporta em csv').requestedCsv, true);
@@ -508,5 +535,191 @@ describe('Stage 2 on-demand file generation (offline)', () => {
     }));
     assert.equal(rMidRevoke.status, 'denied');
     assert.equal(wa.sentDocuments.length, docsBefore, 'must not send document after ICE loses group presence');
+  });
+
+  it('activates file generation for document-in-focus translations/revisions and own voice while keeping forwarded audio strictly blocked', async () => {
+    const { engine, wa, llm, clock, groupId } = setupStage2();
+
+    const pdfBytes = new Uint8Array([37, 80, 68, 70, 2, 2]);
+    wa.mediaFiles.set('ref_contract', { bytes: pdfBytes, mimeType: 'application/pdf' });
+    const fullContract =
+      'Resumo: Contrato de prestação de serviços (3 cláusulas).\n---\n' +
+      'Cláusula 1: Escopo integral.\nCláusula 2: Pagamento 30 dias.\nCláusula 3: Foro de São Paulo.';
+    llm.onExtractMedia = async () => ({ extract: fullContract, usage: { inputTokens: 900, outputTokens: 400 } });
+
+    // 1. Upload & explain PDF in DM ICE -> then natural "发给我中文版" (previous doc in focus) activates allowFile with FULL extract!
+    await engine.onMessage(dmIceMsg('dm_pdf_src', {
+      kind: 'document',
+      media: { mimeType: 'application/pdf', fileName: 'Contrato_SP.pdf', fileBytes: pdfBytes.byteLength, mediaRef: 'ref_contract' },
+      timestamp: clock.now(),
+    }));
+    llm.onRespond = async (input) => {
+      assert.equal(input.allowFile, true);
+      assert.ok(input.context.some((m) => m.waId === 'dm_pdf_src' && m.mediaExtract?.includes('Foro de São Paulo')));
+      return {
+        text: '已生成完整中文版合同。',
+        usage: { inputTokens: 1200, outputTokens: 450 },
+        shouldConsolidate: false,
+        generatedFile: {
+          format: 'docx',
+          fileName: 'Contrato_SP_ZH.docx',
+          document: { title: '服务合同', sections: [{ heading: '条款', blocks: [{ type: 'paragraph', text: '第三条：圣保罗管辖。' }] }] },
+        },
+      };
+    };
+    const rZhVer = await engine.onMessage(dmIceMsg('dm_ask_zh_ver', { text: '发给我中文版', timestamp: clock.now() + 1000 }));
+    assert.equal(rZhVer.status, 'replied');
+    assert.equal(wa.sentDocuments.length, 1);
+    const botDocWaId = wa.sentDocuments[0]!.waId;
+
+    // 2. Replying to bot-generated .docx asking for adjustment activates allowFile AND carries full source contract!
+    llm.onRespond = async (input) => {
+      assert.equal(input.allowFile, true);
+      assert.ok(input.context.some((m) => m.waId === 'dm_pdf_src' && m.mediaExtract?.includes('Pagamento 30 dias')));
+      return {
+        text: '已按要求修改第三条。',
+        usage: { inputTokens: 1300, outputTokens: 460 },
+        shouldConsolidate: false,
+        generatedFile: {
+          format: 'docx',
+          fileName: 'Contrato_SP_ZH_v2.docx',
+          document: { title: '服务合同（修订）', sections: [{ heading: '条款', blocks: [{ type: 'paragraph', text: '第三条：15天付款。' }] }] },
+        },
+      };
+    };
+    const rRevise = await engine.onMessage(dmIceMsg('dm_revise_doc', {
+      text: '改一下第3条付款改为15天',
+      quoted: { messageId: botDocWaId, sender: { jid: '999000111@lid' } },
+      timestamp: clock.now() + 2000,
+    }));
+    assert.equal(rRevise.status, 'replied');
+    assert.equal(wa.sentDocuments.length, 2);
+
+    // 3. Own non-forwarded voice quoting a group document ("me manda em português") activates allowFile as instruction;
+    //    forwarded audio with the EXACT same speech stays strictly a content target (allowFile undefined, instruction empty)!
+    wa.mediaFiles.set('ref_grp_pdf', { bytes: new Uint8Array([37, 80, 68, 70, 3, 3]), mimeType: 'application/pdf' });
+    await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_doc_focus',
+      kind: 'document',
+      media: { mimeType: 'application/pdf', fileName: 'Cotacao_ZH.pdf', fileBytes: 6, mediaRef: 'ref_grp_pdf' },
+      timestamp: clock.now() + 3000,
+    }));
+    wa.audios.set('ref_own_voice', { bytes: new Uint8Array([1, 2, 3]), mimeType: 'audio/ogg' });
+    wa.audios.set('ref_fwd_voice', { bytes: new Uint8Array([4, 5, 6]), mimeType: 'audio/ogg' });
+    llm.onTranscribe = async () => ({
+      text: 'Me manda em português',
+      lang: 'pt',
+      usage: { inputTokens: 100, audioInputTokens: 80, outputTokens: 15 },
+    });
+    llm.onRespond = async () => ({
+      text: 'Resumo em texto.',
+      usage: { inputTokens: 300, outputTokens: 30 },
+      shouldConsolidate: false,
+    });
+
+    await engine.onMessage(dmIceMsg('dm_own_voice_doc', {
+      kind: 'audio',
+      audio: { seconds: 3, mimeType: 'audio/ogg', mediaRef: 'ref_own_voice' },
+      quoted: { messageId: 'dm_pdf_src' },
+      timestamp: clock.now() + 4000,
+    }));
+    const ownCall = llm.respondCalls.at(-1)!;
+    assert.equal(ownCall.instruction, 'Me manda em português');
+    assert.equal(ownCall.allowFile, true);
+
+    await engine.onMessage(dmIceMsg('dm_fwd_voice_doc', {
+      kind: 'audio',
+      isForwarded: true,
+      audio: { seconds: 3, mimeType: 'audio/ogg', mediaRef: 'ref_fwd_voice' },
+      timestamp: clock.now() + 5000,
+    }));
+    const fwdCall = llm.respondCalls.at(-1)!;
+    assert.equal(fwdCall.instruction, '', 'forwarded audio must never act as user instruction');
+    assert.equal(fwdCall.allowFile, undefined, 'forwarded audio must never activate file generation');
+    assert.equal(fwdCall.targets[0]?.waId, 'dm_fwd_voice_doc');
+
+    // 4. Document promoted via FTS search (unquoted, after filler chat) activates allowFile with full content;
+    //    replying directly to the bot's text explanation about multiple documents prioritizes the newest document first!
+    const oldBig = 'Resumo: Contrato antigo.\n---\nANTIGO-99 ' + 'A'.repeat(28_000);
+    const newBig = 'Resumo: Contrato novo Z88-UNIQUE.\n---\nNOVO-Z88-UNIQUE ' + 'B'.repeat(28_000);
+    wa.mediaFiles.set('ref_old_doc', { bytes: new Uint8Array([37, 80, 68, 70, 8, 1]), mimeType: 'application/pdf' });
+    wa.mediaFiles.set('ref_new_doc', { bytes: new Uint8Array([37, 80, 68, 70, 8, 2]), mimeType: 'application/pdf' });
+    let extractIdx = 0;
+    llm.onExtractMedia = async () => ({
+      extract: ++extractIdx === 1 ? oldBig : newBig,
+      usage: { inputTokens: 800, outputTokens: 2000 },
+    });
+    await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_old_big',
+      kind: 'document',
+      text: '@ICEstente',
+      media: { mimeType: 'application/pdf', fileName: 'Antigo.pdf', fileBytes: 6, mediaRef: 'ref_old_doc' },
+      timestamp: clock.now() + 6000,
+    }));
+    await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_new_big',
+      kind: 'document',
+      text: '@ICEstente',
+      media: { mimeType: 'application/pdf', fileName: 'Novo.pdf', fileBytes: 6, mediaRef: 'ref_new_doc' },
+      timestamp: clock.now() + 7000,
+    }));
+    await engine.onMessage(grpMsg(groupId, { messageId: 'g_filler', text: 'Beleza, combinado.', timestamp: clock.now() + 8000 }));
+
+    // 4a. Unquoted question matching Z88-UNIQUE via FTS promotes Novo.pdf -> document in focus -> allowFile = true!
+    llm.onSelectMedia = async () => ({ selectedIds: [], usage: { inputTokens: 100, outputTokens: 10 } });
+    const rFtsDoc = await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_fts_translate',
+      text: '@ICEstente me manda em chinês o Z88-UNIQUE',
+      timestamp: clock.now() + 9000,
+    }));
+    assert.equal(rFtsDoc.status, 'replied');
+    const ftsDocCall = llm.respondCalls.at(-1)!;
+    assert.equal(ftsDocCall.allowFile, true, 'FTS-promoted document must count as document in focus');
+    assert.ok(ftsDocCall.context.some((m) => m.waId === 'g_new_big' && m.mediaExtract?.includes('NOVO-Z88-UNIQUE')));
+
+    // 4b. Bot explains two large documents in text (13k Han tokens each); replying directly to that bot explanation
+    //     asking "发给我中文版" activates allowFile and prioritizes the NEWEST document under the 24k full-media budget!
+    wa.mediaFiles.set('ref_doc_3', { bytes: new Uint8Array([37, 80, 68, 70, 8, 3]), mimeType: 'application/pdf' });
+    wa.mediaFiles.set('ref_doc_4', { bytes: new Uint8Array([37, 80, 68, 70, 8, 4]), mimeType: 'application/pdf' });
+    let extraSeq = 0;
+    llm.onExtractMedia = async () => ({
+      extract: `Resumo: Doc extra ${++extraSeq}.\n---\nEXTRA-${extraSeq}-MARKER ` + '汉'.repeat(13_000),
+      usage: { inputTokens: 800, outputTokens: 2000 },
+    });
+    await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_extra_3',
+      kind: 'document',
+      text: '@ICEstente',
+      media: { mimeType: 'application/pdf', fileName: 'Extra3.pdf', fileBytes: 6, mediaRef: 'ref_doc_3' },
+      timestamp: clock.now() + 11_000,
+    }));
+    await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_extra_4',
+      kind: 'document',
+      text: '@ICEstente',
+      media: { mimeType: 'application/pdf', fileName: 'Extra4.pdf', fileBytes: 6, mediaRef: 'ref_doc_4' },
+      timestamp: clock.now() + 12_000,
+    }));
+    const rExplainRecent = await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_explain_recent',
+      text: '@ICEstente o que mudou entre os arquivos?',
+      timestamp: clock.now() + 13_000,
+    }));
+    assert.equal(rExplainRecent.status, 'replied');
+    const recentExplainWaId = rExplainRecent.status === 'replied' ? rExplainRecent.responseWaId : '';
+
+    const rReplyExplain = await engine.onMessage(grpMsg(groupId, {
+      messageId: 'g_reply_explain',
+      text: '发给我中文版',
+      quoted: { messageId: recentExplainWaId, sender: { jid: '999000111@lid' } },
+      timestamp: clock.now() + 14_000,
+    }));
+    assert.equal(rReplyExplain.status, 'replied');
+    const replyExplainCall = llm.respondCalls.at(-1)!;
+    assert.equal(replyExplainCall.allowFile, true, 'direct reply to bot explanation about a document must count as document in focus');
+    const extra4InCtx = replyExplainCall.context.find((m) => m.waId === 'g_extra_4');
+    const extra3InCtx = replyExplainCall.context.find((m) => m.waId === 'g_extra_3');
+    assert.ok(extra4InCtx?.mediaExtract?.includes('EXTRA-2-MARKER'), 'newest prior source document must be promoted first');
+    assert.equal(extra3InCtx?.mediaExtract?.includes('EXTRA-1-MARKER'), false, 'older document beyond 24k full-media budget stays as summary');
   });
 });

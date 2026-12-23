@@ -47,6 +47,13 @@ interface FileGenerationIntent {
   requestedCsv: boolean;
 }
 
+interface FileGenerationContext {
+  /** True when a document (attached, quoted, selected/promoted in turn, previous relevant, or bot reply about a doc) is in focus. */
+  hasDocument?: boolean;
+  /** True when replying to or continuing a bot-generated document. */
+  replyToBotDocument?: boolean;
+}
+
 export const GENERATED_FILE_MIMES: Readonly<Record<GeneratedFileFormat, string>> = {
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   csv: 'text/csv',
@@ -72,24 +79,44 @@ const OUTPUT_ZH_RE =
   /(?:成|为)\s*(?:表格|表|excel|xlsx|csv|word|docx|pdf|文档|文件|报告|清单|装箱单|发票)/;
 
 const EXPLICIT_REQUEST_RE =
-  /(?:\b(?:por\s+favor|pfv)\s*[,:]?\s*(?:uma?\s+)?(?:planilha|tabela|relatorio|documento|arquivo|xlsx|csv|docx|pdf|excel|word|packing\s+list)\b|\b(?:quero|preciso\s+de|(?:me\s+)?(?:manda|mandar|mande|envia|enviar|envie))\s+uma?\s+(?:planilha|tabela|relatorio|documento|arquivo|xlsx|csv|docx|pdf|excel|word|packing\s+list)\b|\b(?:please\s*[,:]?\s*(?:an?\s+)?|(?:send|give)\s+(?:me\s+)?an?\s+)(?:spreadsheet|sheet|table|document|report|file|invoice|packing\s+list|xlsx|csv|docx|pdf|excel|word)\b|(?:帮我|请)\s*[,，:]?\s*(?:一?[份个张])?(?:表格|电子表格|报告|装箱单|文档|文件|清单|发票|报价单|excel|xlsx|csv|word|docx|pdf))/;
+  /(?:\b(?:(?:por\s+favor|pfv)\s*[,:]?\s*(?:uma?\s+)?|(?:quero|preciso\s+de|manda|mandar|mande|envia|enviar|envie)\s+uma?\s+|(?:me\s+(?:manda|mandar|mande|envia|enviar|envie)|(?:manda|mande|envia|envie)\s+(?:pra|para)\s+mim)\s+(?:(?:uma?|os?|as?|ess[ea]s?|est[ea]s?)\s+)?)(?:planilhas?|tabelas?|relatorios?|documentos?|arquivos?|xlsx|xls|csv|docx|doc|pdf|excel|word|packing\s+list)\b|\b(?:please\s*[,:]?\s*(?:an?\s+)?|(?:send|give)\s+(?:me\s+(?:an?|the)|an?)\s+)(?:spreadsheet|sheet|table|document|report|file|invoice|packing\s+list|xlsx|xls|csv|docx|doc|pdf|excel|word)\b|(?:帮我|请)\s*[,，:]?\s*(?:一?[份个张])?(?:表格|电子表格|报告|装箱单|文档|文件|清单|发票|报价单|excel|xlsx|xls|csv|word|docx|doc|pdf))/;
+
+const SEND_ZH_RE = /(?:发给我|发我|传给我)/;
+const ZH_THIRD_PARTY_SENT_RE =
+  /(?:(?:他|她|对方|客户|供应商|老板|同事)[^，,。！？?!]{0,12}(?:发给我|发我|传给我)|(?:发给我|发我|传给我)了)/;
+
+const DOC_LANG_VERSION_LATIN_RE =
+  /(?:\b(?:(?:me\s+)?(?:manda|mandar|mande|envia|enviar|envie|passa|passar|passe|gera|gerar|gere|faz|fazer|faca|quero|preciso(?:\s+d[aeo])?|send|give|make|create|output|convert)\b[^.?!]*\b(?:em|para|pra|no|na|in|into|to)\s+(?:portugues|pt(?:-?br)?|chines|mandarim|zh(?:-?hans)?|ingles|english|portuguese|chinese|bilingue|bilingual)|versao\s+(?:em\s+)?(?:portugues[a]?|pt(?:-?br)?|chines[a]?|mandarim|zh(?:-?hans)?|ingles[a]?|bilingue)|(?:portuguese|chinese|english|bilingual)\s+version|(?:me\s+)?(?:manda|mandar|mande|envia|enviar|envie|send|give)\b[^.?!]*\b(?:traduzid[oa]s?|translated)|(?:traduz(?:a|ir|e|ido|ida)?|traducao|translate)\b[^.?!]*\b(?:complet[oa]|inteir[oa]|integral|tod[oa]|full|entire|whole)|(?:complet[oa]|inteir[oa]|integral|full|entire|whole)\b[^.?!]*\b(?:traduz(?:a|ir|e|ido|ida)?|traducao|translate))\b)/;
+
+const DOC_LANG_VERSION_ZH_RE =
+  /(?:中文版|葡萄牙语版|葡语版|葡文版|英文版|英语版|双语版|翻译版|(?:发给我|发我|传给我|给我|转成|翻成|翻译成|译成|做成|改成|换成)\s*(?:完整|全部|整份|整个)?\s*(?:中文|葡萄牙语|葡语|葡文|英文|英语|双语)|(?:完整|全部|全文|整份)\s*(?:翻译|译))/;
+
+const BOT_DOC_REVISION_RE =
+  /(?:\b(?:corrig(?:e|ir|a)|ajust(?:a|ar|e)|alter(?:a|ar|e)|mud(?:a|ar|e)|atualiz(?:a|ar|e)|adicion(?:a|ar|e)|inclu(?:i|ir|a)|acrescent(?:a|ar|e)|remov(?:e|er|a)|tir(?:a|ar|e)|exclu(?:i|ir|a)|apag(?:a|ar|e)|troc(?:a|ar|e)|substitu(?:i|ir|a)|coloc(?:a|ar|e)|bot(?:a|ar|e)|deix(?:a|ar|e)|refaz(?:|er)|refaca|revis(?:a|ar|e)|format(?:a|ar|e)|orden(?:a|ar|e)|reenvi(?:a|ar|e)|(?:manda|mande|envia|envie)\s+(?:de\s+novo|novamente|atualizad[oa]|corrigid[oa])|fix|adjust|change|update|add|include|remove|delete|drop|replace|swap|edit|revise|redo|reformat|sort|resend)\b|(?:修改|改一下|改成|改为|改掉|调整|更新|加上|添加|增加|补充|补上|删除|删掉|去掉|移除|换成|替换|重做|重新|再发|补发|排序|排版))/;
 
 /**
  * Deterministic zero-AI detector for file creation/export requests (PT, ZH, EN).
- * Keeps ordinary reading questions and trade-export chat out of file-generation mode (0 extra overhead).
+ * Also reacts to natural language-version/translation requests when a document is in focus
+ * and adjustment requests when replying to a bot-generated document, keeping ordinary chat at 0 overhead.
  */
-export function detectFileGenerationIntent(query: string): FileGenerationIntent {
+export function detectFileGenerationIntent(query: string, ctx: FileGenerationContext = {}): FileGenerationIntent {
   const trimmed = query.trim();
   if (!trimmed) return { active: false, requestedCsv: false };
   const folded = fold(trimmed);
+  const thirdPartySentZh = ZH_THIRD_PARTY_SENT_RE.test(folded);
 
+  const hasDocument = Boolean(ctx.hasDocument || ctx.replyToBotDocument);
   const active =
     folded.includes('导出') ||
     OUTPUT_PREP_LATIN_RE.test(folded) ||
     OUTPUT_ZH_RE.test(folded) ||
     (ACTION_LATIN_RE.test(folded) && ARTIFACT_LATIN_RE.test(folded)) ||
     (ACTION_ZH_RE.test(folded) && ARTIFACT_ZH_RE.test(folded)) ||
-    EXPLICIT_REQUEST_RE.test(folded);
+    (!thirdPartySentZh && SEND_ZH_RE.test(folded) && ARTIFACT_ZH_RE.test(folded)) ||
+    EXPLICIT_REQUEST_RE.test(folded) ||
+    (hasDocument &&
+      (DOC_LANG_VERSION_LATIN_RE.test(folded) || (!thirdPartySentZh && DOC_LANG_VERSION_ZH_RE.test(folded)))) ||
+    (Boolean(ctx.replyToBotDocument) && BOT_DOC_REVISION_RE.test(folded));
 
   if (!active) return { active: false, requestedCsv: false };
 

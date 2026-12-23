@@ -1,11 +1,17 @@
-import type { MessageKind } from './types.ts';
+import { detectLang, truncate } from './text.ts';
+import type { DetectedLang, MessageKind } from './types.ts';
 
-/** Pure media validation, MIME normalization, and safe text-file decoding (zero I/O). */
+/** Pure media validation, MIME normalization, extract splitting, and safe text-file decoding (zero I/O). */
 
 export const MAX_IMAGE_BYTES = 6 * 1024 * 1024;
 export const MAX_DOCUMENT_BYTES = 12 * 1024 * 1024;
+const MAX_MEDIA_EXTRACT_CHARS = 30_000;
+const MEDIA_SUMMARY_MAX_CHARS = 500;
 const MAX_TEXT_MEDIA_LINES = 600;
 const MAX_TEXT_MEDIA_CHARS = 32_000;
+const EXTRACT_SEPARATOR_RE = /(?:\r?\n)+[ \t]*---[ \t]*(?:\r?\n)+/;
+const GENERIC_MEDIA_NAME_TOKEN_RE =
+  /\b(?:img|vid|aud|doc|ptt|file|scan|wa\d+|whatsapp|screenshot|captura|document|image|photo)\b/gi;
 
 type MediaDelivery = 'inline' | 'text';
 type MediaSkipReason = 'too_large' | 'unsupported_format';
@@ -38,8 +44,20 @@ const DOC_MIME_SPECS: Record<string, MediaSpec> = {
     maxBytes: MAX_DOCUMENT_BYTES,
     maxMb: 12,
   },
+  'application/vnd.ms-excel': {
+    mimeType: 'application/vnd.ms-excel',
+    delivery: 'inline',
+    maxBytes: MAX_DOCUMENT_BYTES,
+    maxMb: 12,
+  },
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document': {
     mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    delivery: 'inline',
+    maxBytes: MAX_DOCUMENT_BYTES,
+    maxMb: 12,
+  },
+  'application/msword': {
+    mimeType: 'application/msword',
     delivery: 'inline',
     maxBytes: MAX_DOCUMENT_BYTES,
     maxMb: 12,
@@ -56,7 +74,9 @@ const EXT_SPECS: Record<string, MediaSpec> = {
   '.webp': { mimeType: 'image/webp', delivery: 'inline', maxBytes: MAX_IMAGE_BYTES, maxMb: 6 },
   '.pdf': DOC_MIME_SPECS['application/pdf']!,
   '.xlsx': DOC_MIME_SPECS['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet']!,
+  '.xls': DOC_MIME_SPECS['application/vnd.ms-excel']!,
   '.docx': DOC_MIME_SPECS['application/vnd.openxmlformats-officedocument.wordprocessingml.document']!,
+  '.doc': DOC_MIME_SPECS['application/msword']!,
   '.csv': DOC_MIME_SPECS['text/csv']!,
   '.txt': DOC_MIME_SPECS['text/plain']!,
 };
@@ -78,7 +98,7 @@ function fileExtension(fileName?: string | null): string | null {
 
 /**
  * Resolves the canonical MIME, delivery mode (`inline` vs UTF-8 `text`), and size cap
- * for supported images (`jpeg`/`png`/`webp` ≤ 6 MB) and documents (`.pdf`/`.xlsx`/`.docx`/`.csv`/`.txt` ≤ 12 MB).
+ * for supported images (`jpeg`/`png`/`webp` ≤ 6 MB) and documents (`.pdf`/`.docx`/`.doc`/`.xlsx`/`.xls`/`.csv`/`.txt` ≤ 12 MB).
  * Normalizes generic WhatsApp MIMEs (e.g. `application/octet-stream`) from `fileName` extension.
  */
 export function resolveMediaSpec(
@@ -101,7 +121,7 @@ export function resolveMediaSpec(
     return null;
   }
 
-  // Document: when an extension is present, trust its canonical spec (rejecting unsupported extensions like .zip/.xls/.doc).
+  // Document: when an extension is present, trust its canonical spec (rejecting unsupported extensions like .zip/.pptx).
   if (ext) {
     return EXT_SPECS[ext] ?? null;
   }
@@ -129,6 +149,72 @@ export function classifyMediaAttachment(
 
 export function isMediaAttachmentKind(kind: MessageKind): boolean {
   return kind === 'image' || kind === 'document';
+}
+
+/** Caps extracted media text safely (without splitting surrogate pairs) and marks `[leitura parcial]` only when cut. */
+export function capMediaExtract(
+  raw: string,
+  truncated = false,
+  maxChars = MAX_MEDIA_EXTRACT_CHARS,
+): { extract: string; truncated: boolean } {
+  let out = raw.trim();
+  let cut = truncated;
+  if (out.length > maxChars) {
+    let slice = out.slice(0, maxChars);
+    const last = slice.charCodeAt(slice.length - 1);
+    if (last >= 0xd800 && last <= 0xdbff) slice = slice.slice(0, -1);
+    out = slice.trimEnd();
+    cut = true;
+  }
+  if (cut && !out.includes('[leitura parcial]')) {
+    out = `${out}\n[leitura parcial]`;
+  }
+  return { extract: out, truncated: cut };
+}
+
+/** Splits an extracted media record into its short top summary and optional full body separated by `\n---\n`. */
+function splitMediaExtract(extract: string | null | undefined): { summary: string; body: string | null } | null {
+  const trimmed = extract?.trim();
+  if (!trimmed) return null;
+  const match = EXTRACT_SEPARATOR_RE.exec(trimmed);
+  if (!match) return { summary: trimmed, body: null };
+  const summary = trimmed.slice(0, match.index).trim();
+  const body = trimmed.slice(match.index + match[0].length).trim() || null;
+  return { summary: summary || body || trimmed, body };
+}
+
+/** Returns only the short top summary of an extracted media record (for background history & memory consolidation). */
+export function mediaExtractSummary(
+  extract: string | null | undefined,
+  maxChars = MEDIA_SUMMARY_MAX_CHARS,
+): string | null {
+  const parts = splitMediaExtract(extract);
+  if (!parts) return null;
+  return parts.summary.length <= maxChars ? parts.summary : truncate(parts.summary, maxChars);
+}
+
+/** Infers language (`pt` / `zh` / `und`) for captionless media from its extracted body/summary or filename. */
+export function inferMediaLang(mediaExtract?: string | null, mediaName?: string | null): DetectedLang {
+  const parts = splitMediaExtract(mediaExtract);
+  if (parts) {
+    if (parts.body) {
+      const bodyLang = detectLang(parts.body);
+      if (bodyLang !== 'und') return bodyLang;
+    }
+    const summaryLang = detectLang(parts.summary);
+    if (summaryLang !== 'und') return summaryLang;
+  }
+  if (mediaName?.trim()) {
+    const stem = mediaName
+      .trim()
+      .replace(/\.[^.]+$/, '')
+      .replace(/[_\-.]+/g, ' ')
+      .replace(GENERIC_MEDIA_NAME_TOKEN_RE, ' ')
+      .replace(/\d+/g, ' ')
+      .trim();
+    if (stem) return detectLang(stem);
+  }
+  return 'und';
 }
 
 interface DecodedTextMedia {

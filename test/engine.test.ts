@@ -1498,18 +1498,23 @@ describe('Phase 4 contextual memory', () => {
     const prompt = llm.respondCalls.at(-1)!;
     assert.ok(prompt.context.some(m => m.waId === 'update'));
     assert.ok(prompt.memory?.some(note => note.includes('Deborah cuida')));
-    assert.equal(prompt.targets[0]?.transcript, '帮我看看 Deborah 说什么');
-    assert.equal(prompt.instruction, '', 'do not repeat the transcript in the prompt');
+    assert.equal(prompt.intent, 'ask');
+    assert.equal(prompt.instruction, '帮我看看 Deborah 说什么', 'own non-forwarded voice becomes effective user instruction');
+    assert.equal(prompt.targets.length, 0, 'own voice instruction must not be duplicated in targets');
 
     llm.onTranscribe = async () => ({ text: 'O que Deborah disse no grupo Mare?', lang: 'pt', usage: { inputTokens: 16, outputTokens: 8 } });
     await engine.onMessage(voice('named', 2));
     assert.deepEqual(llm.respondCalls.at(-1)!.groupNames, { [other]: 'Maré' });
     await engine.onMessage(voice('forwarded', 2, true));
-    assert.ok(llm.respondCalls.at(-1)!.context.every(m => m.chatId === ice));
+    const fwdCall = llm.respondCalls.at(-1)!;
+    assert.ok(fwdCall.context.every(m => m.chatId === ice));
+    assert.equal(fwdCall.instruction, '', 'forwarded audio must never become user instruction');
+    assert.equal(fwdCall.targets[0]?.waId, 'forwarded');
     await engine.onMessage({ ...voice('cached', 2), quoted: { messageId: 'question', sender: { jid: ice } } });
     const reply = llm.respondCalls.at(-1)!;
     assert.deepEqual(reply.groupNames, { [other]: 'Maré' }, 'only the new voice names the group');
-    assert.ok(reply.context.some(m => m.waId === 'cached' && m.transcript?.includes('Mare')));
+    assert.equal(reply.instruction, 'O que Deborah disse no grupo Mare?');
+    assert.equal(reply.targets[0]?.waId, 'question');
     assert.equal(llm.transcribeCalls.length, 2);
     assert.equal(llm.expandCalls.length, 0);
     await engine.memory.idle();
@@ -1925,9 +1930,10 @@ describe('Phase 4 contextual memory', () => {
     assert.equal(dmVoice.status, 'replied');
     if (dmVoice.status === 'replied') assert.equal(dmVoice.responseLang, 'pt');
     const dmCall = llm.respondCalls.at(-1)!;
-    assert.equal(dmCall.targets.length, 2);
+    assert.equal(dmCall.intent, 'ask');
+    assert.equal(dmCall.instruction, 'Esse valor já inclui o seguro marítimo?');
+    assert.equal(dmCall.targets.length, 1);
     assert.equal(dmCall.targets[0]?.waId, 'dm_zh_1');
-    assert.equal(dmCall.targets[1]?.transcript, 'Esse valor já inclui o seguro marítimo?');
 
     // 2. Authorized group: Chinese voice replying to a Portuguese bot reply -> transcribes and replies in zh.
     await engine.onMessage(groupMsg(groupId, { messageId: 'g_pt_src', text: 'O embarque foi confirmado para quinta.', timestamp: clock.now() + 2000 }));
@@ -1947,8 +1953,9 @@ describe('Phase 4 contextual memory', () => {
     if (grpVoice.status === 'replied') assert.equal(grpVoice.responseLang, 'zh');
     const grpCall = llm.respondCalls.at(-1)!;
     assert.equal(grpCall.intent, 'continue');
-    assert.equal(grpCall.targets.length, 2);
-    assert.equal(grpCall.targets[1]?.transcript, '可以再确认一下具体几点装柜吗？');
+    assert.equal(grpCall.instruction, '可以再确认一下具体几点装柜吗？');
+    assert.equal(grpCall.targets.length, 1);
+    assert.equal(grpCall.targets[0]?.waId, botWaId);
   });
 
   it('ignores all stickers at entry, handles unsupported media at 0 tokens without memory activation, and filters findPreviousRelevant', async () => {
@@ -2000,7 +2007,7 @@ describe('Phase 4 contextual memory', () => {
     await engine.memory.idle();
     assert.equal(store.memory(groupId), null);
 
-    // 4. findPreviousRelevant skips captionless video and unsupported document format, targeting previous text.
+    // 4. findPreviousRelevant includes skipped unsupported media (ignoring textless `other`) so lone @bot right below does not jump to older text.
     await engine.onMessage(groupMsg(groupId, { messageId: 'g_prev_txt', text: 'Fatura enviada hoje.', timestamp: clock.now() + 4000 }));
     await engine.onMessage(groupMsg(groupId, { messageId: 'g_prev_vid', kind: 'video', text: undefined, timestamp: clock.now() + 5000 }));
     await engine.onMessage(groupMsg(groupId, {
@@ -2010,17 +2017,62 @@ describe('Phase 4 contextual memory', () => {
       media: { mimeType: 'application/zip', fileName: 'anexo.zip', fileBytes: 1024, skipReason: 'unsupported_format' },
       timestamp: clock.now() + 6000,
     }));
+    await engine.onMessage(groupMsg(groupId, { messageId: 'g_prev_other', kind: 'other', text: undefined, timestamp: clock.now() + 6500 }));
 
     const prevExplain = await engine.onMessage(groupMsg(groupId, {
       messageId: 'g_lone_prev', sender: { jid: '5511999991111@s.whatsapp.net' }, text: '@SinoBridge', timestamp: clock.now() + 7000,
     }));
     assert.equal(prevExplain.status, 'replied');
-    assert.equal(llm.respondCalls.at(-1)?.targets[0]?.waId, 'g_prev_txt');
+    if (prevExplain.status === 'replied') {
+      assert.equal(prevExplain.costMicros, 0);
+      assert.equal(store.getRequest(prevExplain.requestId)?.statusReason, 'unsupported_media');
+      assert.ok(prevExplain.sources.includes(store.getMessageByWaId(groupId, 'g_prev_zip')!.id), 'must target skipped .zip rather than textless other or older text');
+    }
+    assert.equal(llm.respondCalls.length, 0);
 
-    // Unsupported media WITH caption still goes to Gemini normally.
+    // Unsupported media without third-party caption (quoted with text OR own non-forwarded video with command) returns free fixed notice.
+    const zipWithText = await engine.onMessage(groupMsg(groupId, {
+      messageId: 'g_zip_ask',
+      sender: { jid: '5511999991111@s.whatsapp.net' },
+      text: '@SinoBridge o que tem nesse zip?',
+      quoted: { messageId: 'g_prev_zip' },
+      timestamp: clock.now() + 8000,
+    }));
+    assert.equal(zipWithText.status, 'replied');
+    if (zipWithText.status === 'replied') assert.equal(store.getRequest(zipWithText.requestId)?.statusReason, 'unsupported_media');
+
+    const ownVidCmd = await engine.onMessage(groupMsg(groupId, {
+      messageId: 'g_own_vid_cmd',
+      sender: { jid: '5511999991111@s.whatsapp.net' },
+      kind: 'video',
+      text: '@SinoBridge resume esse vídeo',
+      timestamp: clock.now() + 8500,
+    }));
+    assert.equal(ownVidCmd.status, 'replied');
+    if (ownVidCmd.status === 'replied') assert.equal(store.getRequest(ownVidCmd.requestId)?.statusReason, 'unsupported_media');
+    assert.equal(llm.respondCalls.length, 0);
+
+    // Unsupported media WITH a third-party caption (forwarded or quoted) still translates/explains the caption normally via Gemini.
     const capVid = await engine.onMessage(dmIce('dm_vid_cap', { kind: 'video', text: '这个视频发错了吗？', isForwarded: true }));
     assert.equal(capVid.status, 'replied');
     assert.equal(llm.respondCalls.at(-1)?.targets[0]?.waId, 'dm_vid_cap');
+
+    await engine.onMessage(groupMsg(groupId, {
+      messageId: 'g_zip_cap',
+      kind: 'document',
+      text: '这个压缩包发错了，请忽略',
+      media: { mimeType: 'application/zip', fileName: 'errado.zip', fileBytes: 1024, skipReason: 'unsupported_format' },
+      timestamp: clock.now() + 9000,
+    }));
+    const quoteZipCap = await engine.onMessage(groupMsg(groupId, {
+      messageId: 'g_quote_zip_cap',
+      sender: { jid: '5511999991111@s.whatsapp.net' },
+      text: '@SinoBridge',
+      quoted: { messageId: 'g_zip_cap' },
+      timestamp: clock.now() + 9500,
+    }));
+    assert.equal(quoteZipCap.status, 'replied');
+    assert.equal(llm.respondCalls.at(-1)?.targets[0]?.waId, 'g_zip_cap');
     await engine.memory.idle();
   });
 
@@ -2113,7 +2165,8 @@ describe('Phase 4 contextual memory', () => {
     const call = llm.respondCalls.at(-1)!;
     assert.equal(call.targetUnavailable, true);
     assert.equal(call.quotedFallbackText, 'Frete fechado em US$ 900.');
-    assert.equal(call.targets[0]?.transcript, 'Esse valor está confirmado?');
+    assert.equal(call.instruction, 'Esse valor está confirmado?');
+    assert.equal(call.targets.length, 0);
     await engine.memory.idle();
   });
 

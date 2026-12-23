@@ -1,6 +1,17 @@
 # Validação conjunta das Fases 4 e 5
 
-**Piloto em produção desde 12/12/2026.** Os testes técnicos e de segurança pré-lançamento passaram. O aceite conjunto segue em aberto até completar sete dias de estabilidade e avaliar a qualidade em tráfego real. Registre apenas versão, região, período e resultados agregados, sem mensagens, identificadores ou credenciais.
+**Piloto em produção aceito (12/12/2026–21/12/2026, versão `f6ad4bf` em `us-east1-b`).** Os testes técnicos, de segurança e de operação contínua foram concluídos com estabilidade sustentada e validação real das Etapas 1 e 2. Registre apenas versão, região, período e resultados agregados, sem mensagens, identificadores ou credenciais.
+
+## Registro do aceite do piloto
+
+| Indicador | Resultado observado |
+| --- | --- |
+| Versão, host e período | `f6ad4bf`, `e2-micro` em `us-east1-b`, `12/12/2026`–`21/12/2026` |
+| Estabilidade | >9 dias de uptime sem reinícios inesperados (`NRestarts=0`) e 0 eventos de OOM no kernel |
+| Recursos | Pico de memória de `117,9 MiB` no processo (`117,6 MiB` em regime), swap estável (`79,5 MiB` / `1 GiB`, `si/so=0`) e `23 GiB` livres em disco |
+| Retenção e backups | Backups diários no GCS íntegros (10 cópias em `daily/` + arquivo financeiro, `1,59 MiB` no total; `PRAGMA integrity_check=ok` nos três bancos) e journal em `10,4 MiB` |
+| Etapas 1 e 2 em tráfego real | Extrações sob demanda (`PDF`, `XLSX`, `JPEG`, `DOCX`), reuso SHA-256 a custo zero, seleção contextual e geração de `.docx`/`.csv` operacionais; fechamento de rodada incorporou extração integral com separação resumo/corpo, tradução/revisão natural com documento em foco, `.doc`/`.xls` nativos, `skipped` na busca anterior, voz própria como instrução, idioma sem legenda e logs técnicos sanitizados |
+| Gasto real no mês (`2026-12`) | ~US$ 3,58 acumulados (US$ 3,22 liquidados no backup + ~US$ 0,36 pós-backup, ~3,6% do teto mensal de US$ 100,00; 0 reservas pendentes) |
 
 ## Verificações essenciais para implantação e recuperação
 

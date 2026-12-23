@@ -27,8 +27,8 @@ export function audioUnavailableReply(lang: Lang, reason: 'too_long' | 'disabled
 
 export function unsupportedMediaReply(lang: Lang): string {
   return lang === 'zh'
-    ? '目前支持文字、语音、图片（JPG/PNG/WEBP，最大 6 MB）及文档（PDF、XLSX、DOCX、CSV、TXT，最大 12 MB），暂不支持视频或其他格式。'
-    : 'Interpreto texto, áudio, imagens (JPG/PNG/WEBP até 6 MB) e documentos (PDF, XLSX, DOCX, CSV e TXT até 12 MB); não leio vídeos ou outros formatos.';
+    ? '目前支持文字、语音、图片（JPG/PNG/WEBP，最大 6 MB）及文档（PDF、DOCX、DOC、XLSX、XLS、CSV、TXT，最大 12 MB），暂不支持视频或其他格式。'
+    : 'Interpreto texto, áudio, imagens (JPG/PNG/WEBP até 6 MB) e documentos (PDF, DOCX, DOC, XLSX, XLS, CSV e TXT até 12 MB); não leio vídeos ou outros formatos.';
 }
 
 export function mediaTooLargeReply(lang: Lang, maxMb: number): string {
@@ -37,9 +37,14 @@ export function mediaTooLargeReply(lang: Lang, maxMb: number): string {
     : `Esse arquivo ultrapassa o limite de ${maxMb} MB e não pôde ser aberto.`;
 }
 
-export function mediaUnavailableReply(lang: Lang): string {
-  return lang === 'zh'
-    ? '无法获取或读取该文件（可能已过期、损坏或暂时不可用）。'
+export function mediaUnavailableReply(lang: Lang, isDocument = true): string {
+  if (lang === 'zh') {
+    return isDocument
+      ? '无法获取或读取该文件（可能已过期、损坏、受保护或格式不兼容）。如为旧版或受保护文档，建议另存为 .docx、.xlsx 或 .pdf 后重新发送。'
+      : '无法获取或读取该文件（可能已过期、损坏或暂时不可用）。';
+  }
+  return isDocument
+    ? 'Não consegui abrir ou ler esse arquivo (pode ter expirado, estar corrompido, protegido ou em formato incompatível). Se for um documento antigo ou protegido, tente salvar como .docx, .xlsx ou .pdf e reenviar.'
     : 'Não consegui abrir ou ler esse arquivo (pode ter expirado, estar corrompido ou indisponível no momento).';
 }
 

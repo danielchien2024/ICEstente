@@ -256,6 +256,7 @@ export class GeminiLlmAdapter implements LlmPort {
     const res = await this.call({
       model: input.model,
       contents,
+      timeoutMs: 90_000,
       config: {
         systemInstruction: EXTRACT_MEDIA_SYSTEM_PROMPT,
         maxOutputTokens: input.maxOutputTokens,
@@ -271,7 +272,6 @@ export class GeminiLlmAdapter implements LlmPort {
         { retryable: true, possiblyBilled: true },
       );
     }
-    const extract = truncated ? `${raw}\nAlertas/Pendências: [leitura parcial — limite de saída atingido]` : raw;
 
     const estInput = input.data
       ? Math.max(1200, Math.min(30_000, Math.ceil(input.data.byteLength / 300))) + estimateTokens(userPrompt)
@@ -281,7 +281,7 @@ export class GeminiLlmAdapter implements LlmPort {
       outputTokens: Math.max(64, estimateTokens(raw)),
     });
 
-    return { extract, usage, ...(truncated ? { truncated: true } : {}) };
+    return { extract: raw, usage, ...(truncated ? { truncated: true } : {}) };
   }
 
   async selectMedia(input: SelectMediaInput): Promise<SelectMediaOutput> {
