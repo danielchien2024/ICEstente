@@ -308,7 +308,7 @@ export class MediaExtractor {
     context: readonly StoredMessage[];
     groupNames: Readonly<Record<string, string>>;
     candidateChatIds: readonly string[];
-    iceAudience?: { chatId: string; iceId: string };
+    iceAudience?: { localChatIds: readonly string[]; iceId: string };
     readable: (m: StoredMessage) => boolean;
     formatSender: (m: StoredMessage) => string;
     authorizedForIds: (ids: readonly number[]) => Promise<boolean>;

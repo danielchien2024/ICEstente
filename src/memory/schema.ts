@@ -18,6 +18,7 @@ CREATE TABLE chats (
   leave_after INTEGER,
   ice_member TEXT,
   ice_since INTEGER,
+  admin_present INTEGER,
   memory_scope TEXT,
   memory_through INTEGER NOT NULL DEFAULT 0,
   evaluated_at INTEGER,
@@ -112,6 +113,20 @@ CREATE TABLE requests (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX idx_requests_response ON requests (response_message_id);
+
+-- Active passive feedback reactions on persisted bot messages (at most 1 per bot message + participant).
+CREATE TABLE reactions (
+  chat_id TEXT NOT NULL REFERENCES chats(id),
+  message_id INTEGER NOT NULL REFERENCES messages(id),
+  request_id INTEGER REFERENCES requests(id),
+  participant_id TEXT NOT NULL,
+  participant_role TEXT NOT NULL CHECK (participant_role IN ('admin', 'ice', 'member')),
+  emoji TEXT NOT NULL CHECK (emoji IN ('👍', '👎')),
+  ts INTEGER NOT NULL,
+  PRIMARY KEY (message_id, participant_id)
+);
+CREATE INDEX idx_reactions_chat_ts ON reactions (chat_id, ts);
+CREATE INDEX idx_reactions_request ON reactions (request_id) WHERE request_id IS NOT NULL;
 
 CREATE TABLE memory_changes (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,

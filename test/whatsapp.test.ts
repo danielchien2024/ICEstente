@@ -21,6 +21,7 @@ import {
   normalizeCall,
   normalizeGroupParticipants,
   normalizeMessage,
+  normalizeReaction,
 } from '../src/whatsapp/normalize.ts';
 import { FakeClock, FakeLlm, FakeLogSink, makeTestConfig } from './fakes.ts';
 
@@ -154,6 +155,7 @@ async function createWaHarness(opts: {
   const engine = new SinoBridgeEngine({ store, wa, llm, budget, config, clock, log: sink.logger });
   wa.bindHooks({
     onMessage: (m) => engine.onMessage(m),
+    onReaction: (r) => engine.onReaction(r),
     onCall: (c) => engine.onCall(c),
     onParticipantsChanged: (id, change) => engine.onParticipantsChanged(id, change),
     onDisconnect: () => engine.onDisconnect(),
@@ -1038,6 +1040,109 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
       } finally {
         await h.close();
       }
+    }
+  });
+
+  it('captures WhatsApp messages.reaction passively on persisted bot messages with LID enrichment and ignores non-bot reactions', async () => {
+    const groupId = '1203630499@g.us';
+    const adminLid = '444555666@lid';
+    const adminPn = '5511999991111@s.whatsapp.net';
+    const h = await createWaHarness({
+      clock: new FakeClock('2026-12-20T12:00:00Z'),
+      env: {
+        WA_SHADOW_MODE: 'false',
+        AUTHORIZED_NUMBERS: '5511999991111,5511999992222',
+        ICE_ID: '5511999992222',
+        ADMIN_NUMBERS: '5511999991111',
+      },
+      setupSocket: (s) => {
+        s.lidPnMap.set(adminLid, adminPn);
+        s.groups.set(groupId, {
+          id: groupId,
+          subject: 'Operação',
+          participants: [
+            { id: '999000111@lid' },
+            { id: adminLid, phoneNumber: adminPn },
+            { id: '5511999992222@s.whatsapp.net' },
+          ],
+        } as unknown as GroupMetadata);
+      },
+      open: true,
+    });
+    try {
+      const tsSec = Math.floor(h.clock.now() / 1000);
+      h.sock.emit('messages.upsert', {
+        type: 'notify',
+        messages: [{
+          key: { remoteJid: groupId, id: 'm_ask', fromMe: false, participant: adminPn },
+          pushName: 'Daniel',
+          messageTimestamp: tsSec,
+          message: { extendedTextMessage: { text: '@SinoBridge tudo bem?', contextInfo: { mentionedJid: ['999000111@lid'] } } },
+        } as unknown as WAMessage],
+      });
+      await h.settle();
+      assert.equal(h.sock.sent.length, 1);
+      const botMsg = h.store.getMessageByWaId(groupId, 'wa_out_1')!;
+      assert.ok(botMsg && botMsg.isBot);
+
+      // Reaction arrives with LID only (no participantAlt) -> enriched via lidMapping and recorded with role='admin'!
+      h.sock.emit('messages.reaction', [
+        {
+          key: { remoteJid: groupId, id: 'wa_out_1', fromMe: true },
+          reaction: {
+            key: { remoteJid: groupId, id: 'react_1', fromMe: false, participant: adminLid },
+            text: '👍🏾',
+            senderTimestampMs: h.clock.now() + 2000,
+          },
+        },
+        {
+          // Reaction on human message must be ignored.
+          key: { remoteJid: groupId, id: 'm_ask', fromMe: false },
+          reaction: {
+            key: { remoteJid: groupId, id: 'react_2', fromMe: false, participant: adminLid },
+            text: '👍',
+            senderTimestampMs: h.clock.now() + 2500,
+          },
+        },
+      ]);
+      await h.settle();
+
+      const recorded = h.store.listReactions(botMsg.id);
+      assert.equal(recorded.length, 1);
+      assert.equal(recorded[0]?.participantId, adminPn);
+      assert.equal(recorded[0]?.participantRole, 'admin');
+      assert.equal(recorded[0]?.emoji, '👍');
+      assert.ok(recorded[0]?.requestId !== null);
+
+      // Swap to 👎 then remove (empty text) -> updates then deletes without any bot reply.
+      h.sock.emit('messages.reaction', [{
+        key: { remoteJid: groupId, id: 'wa_out_1', fromMe: true },
+        reaction: {
+          key: { remoteJid: groupId, id: 'react_3', fromMe: false, participant: adminLid },
+          text: '👎',
+          senderTimestampMs: h.clock.now() + 3000,
+        },
+      }]);
+      await h.settle();
+      assert.equal(h.store.listReactions(botMsg.id)[0]?.emoji, '👎');
+
+      h.sock.emit('messages.reaction', [{
+        key: { remoteJid: groupId, id: 'wa_out_1', fromMe: true },
+        reaction: {
+          key: { remoteJid: groupId, id: 'react_4', fromMe: false, participant: adminLid },
+          text: '',
+          senderTimestampMs: h.clock.now() + 4000,
+        },
+      }]);
+      await h.settle();
+      assert.equal(h.store.listReactions(botMsg.id).length, 0);
+      assert.equal(h.sock.sent.length, 1, 'adapter reactions must never trigger outgoing messages');
+
+      // Direct normalizeReaction ignores status/newsletter/missing group participant.
+      assert.equal(normalizeReaction({ key: { remoteJid: 'status@broadcast', id: 'x' }, reaction: { text: '👍' } }), null);
+      assert.equal(normalizeReaction({ key: { remoteJid: groupId, id: 'wa_out_1' }, reaction: { key: { remoteJid: groupId, fromMe: false }, text: '👍' } }), null);
+    } finally {
+      await h.close();
     }
   });
 });

@@ -252,6 +252,12 @@ describe('memory, bilingual search & selective retrieval', () => {
           transcript_attempts INTEGER NOT NULL DEFAULT 0, transcript_model TEXT, transcript_next_retry_at INTEGER,
           audio_sha256 TEXT, created_at INTEGER NOT NULL, UNIQUE (chat_id, wa_id));
         CREATE VIRTUAL TABLE message_fts USING fts5 (body, tokenize = 'unicode61 remove_diacritics 2');
+        CREATE TABLE requests (id INTEGER PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id),
+          trigger_message_id INTEGER NOT NULL UNIQUE REFERENCES messages(id), requester_id TEXT NOT NULL,
+          intent TEXT NOT NULL, instruction TEXT NOT NULL, target_kind TEXT NOT NULL,
+          target_message_id INTEGER REFERENCES messages(id), response_lang TEXT, status TEXT NOT NULL,
+          status_reason TEXT, response_message_id INTEGER REFERENCES messages(id), sources TEXT, model TEXT,
+          cost_micros INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
         PRAGMA user_version=5;
       `);
       legacy.close();
@@ -262,6 +268,11 @@ describe('memory, bilingual search & selective retrieval', () => {
         for (const col of ['media_mime', 'media_name', 'media_bytes', 'media_status', 'media_extract', 'media_sha256', 'media_model']) {
           assert.ok(cols.has(col), `missing additive column ${col}`);
         }
+        const chatCols = new Set((migrated.prepare('PRAGMA table_info(chats)').all() as Array<{ name: string }>).map((c) => c.name));
+        assert.ok(chatCols.has('admin_present'), 'missing additive chats.admin_present column');
+        const reactionsTable = migrated.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='reactions'").get();
+        assert.ok(reactionsTable, 'missing additive reactions table');
+        assert.deepEqual(migrated.prepare('PRAGMA foreign_key_check').all(), []);
       } finally { migrated.close(); }
     } finally {
       rmSync(dir, { recursive: true, force: true });

@@ -20,7 +20,7 @@ import { MediaTooLargeError, systemClock } from '../app/ports.ts';
 import type { Config } from '../config.ts';
 import { isGroupJid, normalizeJid, phoneFromJid } from '../domain/identity.ts';
 import type { BotIdentity } from '../domain/interaction.ts';
-import type { InboundCall, InboundMessage, PersonRef } from '../domain/types.ts';
+import type { InboundCall, InboundMessage, InboundReaction, PersonRef } from '../domain/types.ts';
 import type { Store } from '../memory/store.ts';
 import { createSqliteAuthState, type SqliteAuthHandle } from './auth-store.ts';
 import {
@@ -32,12 +32,14 @@ import {
   normalizeCall,
   normalizeGroupParticipants,
   normalizeMessage,
+  normalizeReaction,
 } from './normalize.ts';
 
 type ConnectionPhase = 'idle' | 'connecting' | 'qr' | 'open' | 'reconnecting' | 'logged_out' | 'stopped';
 
 interface BaileysEngineHooks {
   onMessage(msg: InboundMessage): Promise<unknown>;
+  onReaction?(reaction: InboundReaction): Promise<unknown>;
   onCall(call: InboundCall): Promise<unknown>;
   onParticipantsChanged(chatId: string, change?: ParticipantChange): Promise<unknown>;
   onDisconnect?(): void;
@@ -603,6 +605,15 @@ export class BaileysAdapter implements WhatsAppPort {
         }),
       );
     });
+
+    sock.ev.on('messages.reaction', (events) => {
+      if (this.stopped || !this.acceptingEvents || !this.hooks?.onReaction) return;
+      this.trackTask(
+        this.handleMessagesReaction(events).catch((err) => {
+          this.log.error('wa.messages_reaction_failed', { error: err instanceof Error ? err.message : String(err) });
+        }),
+      );
+    });
   }
 
   private async handleConnectionUpdate(sock: BaileysSocketLike, update: BaileysEventMap['connection.update']): Promise<void> {
@@ -732,6 +743,35 @@ export class BaileysAdapter implements WhatsAppPort {
     }
 
     if (sawAudio && this.acceptingEvents) this.triggerDrain();
+  }
+
+  private async handleMessagesReaction(events: BaileysEventMap['messages.reaction']): Promise<void> {
+    const now = this.clock.now();
+    for (const ev of events) {
+      if (this.stopped || !this.acceptingEvents) break;
+      try {
+        const reaction = normalizeReaction(ev, { nowMs: now });
+        if (!reaction || (this.historyStart > 0 && reaction.timestamp < this.historyStart)) continue;
+        const idRefs = [
+          ...(ev.key ? extractIdentityRefsFromKey(ev.key) : []),
+          ...(ev.reaction?.key ? extractIdentityRefsFromKey(ev.reaction.key as WAMessageKey) : []),
+        ];
+        if (idRefs.length > 0) this.hooks?.registerIdentities(idRefs);
+
+        if (!reaction.fromMe && !reaction.sender.phone && reaction.sender.lid) {
+          const [enriched] = await this.enrichFromLidMapping([reaction.sender]);
+          if (enriched?.phone) {
+            reaction.sender = enriched;
+            this.hooks?.registerIdentities([enriched]);
+          }
+        }
+
+        if (this.stopped || !this.acceptingEvents) break;
+        await this.hooks?.onReaction?.(reaction);
+      } catch (err) {
+        this.log.error('wa.reaction_error', { error: err instanceof Error ? err.message : String(err) });
+      }
+    }
   }
 
   private scheduleReconnect(fixedDelayMs?: number): void {

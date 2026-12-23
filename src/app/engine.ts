@@ -4,14 +4,27 @@ import type { BudgetDenyReason, BudgetLedger } from '../budget/ledger.ts';
 import { GEMINI_MODEL } from '../budget/pricing.ts';
 import type { Config } from '../config.ts';
 import { callPaid } from './paid-call.ts';
-import { classifyInteraction, resolveResponseLang } from '../domain/interaction.ts';
+import { classifyInteraction, normalizeFeedbackEmoji, resolveResponseLang } from '../domain/interaction.ts';
 import { detectFileGenerationIntent, FILE_GEN_MAX_OUTPUT_TOKENS } from '../domain/file-gen.ts';
+import { refIds } from '../domain/identity.ts';
 import { inferMediaLang, isMediaAttachmentKind, mediaExtractSummary } from '../domain/media.ts';
 import { detectLang, estimateTokens, fold, truncate } from '../domain/text.ts';
-import type { DetectedLang, InboundCall, InboundMessage, Intent, Lang, StoredMessage, TargetRef, TranscriptStatus } from '../domain/types.ts';
+import type {
+  DetectedLang,
+  FeedbackEmoji,
+  InboundCall,
+  InboundMessage,
+  InboundReaction,
+  Intent,
+  Lang,
+  ParticipantRole,
+  StoredMessage,
+  TargetRef,
+  TranscriptStatus,
+} from '../domain/types.ts';
 import { matchesTopic, mergeFullMedia, retrieveContext } from '../memory/retrieval.ts';
 import { extractTerms } from '../memory/search.ts';
-import type { ChatStatus, RequestStatus, Store } from '../memory/store.ts';
+import { isPersonalMemoryScope, type ChatStatus, type RequestStatus, type Store } from '../memory/store.ts';
 import {
   audioUnavailableReply,
   budgetExceededReply,
@@ -37,6 +50,11 @@ type MessageOutcome =
   | { status: 'denied'; requestId: number; reason: string }
   | { status: 'replied'; requestId: number; responseWaId: string; responseLang: Lang; sources: number[]; costMicros: number }
   | { status: 'failed'; requestId: number; reason: string };
+
+type ReactionOutcome =
+  | { status: 'ignored'; reason: string }
+  | { status: 'recorded'; messageId: number; requestId: number | null; emoji: FeedbackEmoji; role: ParticipantRole }
+  | { status: 'removed'; messageId: number };
 
 interface RecoveryReport {
   staleReservationsSettled: number;
@@ -143,7 +161,7 @@ export class SinoBridgeEngine {
       isPaused: paused,
       onCompleted: (msg) => {
         const scope = this.store.getChat(msg.chatId)?.memoryScope;
-        if (scope && !(msg.isForwarded && scope.startsWith('ice:'))) this.memory.wake(scope);
+        if (scope && !(msg.isForwarded && isPersonalMemoryScope(scope))) this.memory.wake(scope);
       },
       isChatActive: (chatId) => this.auth.isChatAuthorized(chatId),
     });
@@ -173,6 +191,66 @@ export class SinoBridgeEngine {
       this.log.warn('call.reject_failed', { callId: call.callId, error: err instanceof Error ? err.message : String(err) });
       return false;
     }
+  }
+
+  /** Passively records/updates/removes 👍 and 👎 reactions on persisted bot messages in active authorized chats. */
+  async onReaction(reaction: InboundReaction): Promise<ReactionOutcome> {
+    if (this.stopping) return { status: 'ignored', reason: 'shutting_down' };
+    if (reaction.fromMe) return { status: 'ignored', reason: 'from_me' };
+    if (reaction.chatId === 'status@broadcast') return { status: 'ignored', reason: 'status_broadcast' };
+    if (!this.auth.isConnected()) return { status: 'ignored', reason: 'disconnected' };
+
+    const target = this.store.getMessageByWaId(reaction.chatId, reaction.targetMessageId);
+    if (!target || !target.isBot) return { status: 'ignored', reason: 'not_bot_message' };
+
+    if (reaction.chatType === 'direct' && !this.auth.checkDirectSender(reaction.sender).authorized) {
+      return { status: 'ignored', reason: 'unauthorized_dm' };
+    }
+    if (!(await this.auth.isChatAuthorized(reaction.chatId))) {
+      return { status: 'ignored', reason: this.unauthorizedReason() };
+    }
+
+    const now = this.clock.now();
+    if (this.auth.includesBot([reaction.sender], now)) return { status: 'ignored', reason: 'from_me' };
+    const resolved = this.store.resolve(reaction.sender, now);
+    const ids = refIds(reaction.sender);
+    const aliases = [resolved.jid, ...(ids.lid ? [ids.lid] : [])];
+    const role = this.auth.participantRole(reaction.sender);
+    const emoji = normalizeFeedbackEmoji(reaction.emoji);
+
+    if (!emoji) {
+      const removed = this.store.deleteReaction(target.id, resolved.personId, aliases, resolved.phone);
+      if (removed) {
+        this.log.info('reaction.removed', { chatId: reaction.chatId, messageId: target.id, participantRole: role });
+        return { status: 'removed', messageId: target.id };
+      }
+      return { status: 'ignored', reason: 'unsupported_emoji' };
+    }
+
+    const req = this.store.requestByResponseMessage(target.id);
+    const requestId = req?.id ?? null;
+    const timestamp = reaction.timestamp || now;
+    this.store.upsertReaction(
+      {
+        chatId: reaction.chatId,
+        messageId: target.id,
+        requestId,
+        participantId: resolved.personId,
+        participantRole: role,
+        emoji,
+        timestamp,
+      },
+      aliases,
+      resolved.phone,
+    );
+    this.log.info('reaction.recorded', {
+      chatId: reaction.chatId,
+      messageId: target.id,
+      requestId,
+      participantRole: role,
+      emoji,
+    });
+    return { status: 'recorded', messageId: target.id, requestId, emoji, role };
   }
 
   async onParticipantsChanged(chatId: string, change?: ParticipantChange): Promise<ChatStatus> {
@@ -496,8 +574,17 @@ export class SinoBridgeEngine {
 
     const requesterIsIce = this.auth.isIce({ jid: senderId });
     const privateIce = msg.chatType === 'direct' && requesterIsIce && this.auth.isIce({ jid: msg.chatId });
-    const memoryScope = privateIce ? this.auth.iceMemoryScope : msg.chatType === 'group' ? msg.chatId : undefined;
-    const checkMemory = Boolean(memoryScope && (!privateIce || !msg.isForwarded));
+    const requesterIsAdmin = !requesterIsIce && this.auth.isAdmin({ jid: senderId });
+    const privateAdmin = msg.chatType === 'direct' && requesterIsAdmin && this.auth.isAdmin({ jid: msg.chatId });
+    const privatePersonal = privateIce || privateAdmin;
+    const memoryScope = privateIce
+      ? this.auth.iceMemoryScope
+      : privateAdmin
+        ? this.auth.adminMemoryScope
+        : msg.chatType === 'group'
+          ? msg.chatId
+          : undefined;
+    const checkMemory = Boolean(memoryScope && (!privatePersonal || !msg.isForwarded));
     const isBatch = !!batchTargetIds?.length;
     const single = isBatch ? null : this.resolveTarget(msg.chatId, triggerMessage, senderId, targetRef);
     let targets = (isBatch ? batchTargetIds.map(id => this.store.getMessage(id)) : [single])
@@ -569,12 +656,20 @@ export class SinoBridgeEngine {
 
     const queryText = effectiveInstruction;
     const localOnly = !msg.quoted && (effectiveIntent === 'translate' || msg.isForwarded);
-    const eligible = privateIce && !localOnly ? await this.auth.iceGroups() : [];
+    const personalChatIds = privateAdmin && !localOnly ? this.auth.adminDirectChatIds(msg.chatId) : [msg.chatId];
+    const eligible = !localOnly
+      ? privateIce
+        ? await this.auth.iceGroups()
+        : privateAdmin
+          ? await this.auth.adminGroups()
+          : []
+      : [];
     const question = fold(queryText);
     const named = eligible.filter(({ name }) => name &&
       new RegExp(String.raw`(?<!\p{ID_Continue})${RegExp.escape(fold(name))}(?!\p{ID_Continue})`, 'u').test(question));
     const groups = new Map((named.length === 1 ? named : eligible).map(g => [g.id, g.name ?? 'grupo sem nome']));
-    const readable = this.auth.evidence(msg.chatId, privateIce, groups);
+    const accessScope = privateIce ? 'ice' : privateAdmin ? 'admin' : 'local';
+    const readable = this.auth.evidence(msg.chatId, accessScope, groups);
 
     targets = targets.filter(readable).map(m => this.auth.contextMessage(m));
     const targetUnavailable = (targetRef.kind === 'quoted' || targetRef.kind === 'previous') && !targets.some(m => m.id === single?.id);
@@ -583,9 +678,15 @@ export class SinoBridgeEngine {
     // A recent reply gives an implicit follow-up its original conversation.
     const implicit = !msg.quoted && ((effectiveIntent === 'ask' && !targets.length) ||
       (effectiveIntent === 'explain' && !effectiveInstruction && targetRef.kind === 'previous'));
+    const priorWindowLimit = effectiveIntent === 'ask' ? 2 : 1;
     const priorReply = implicit
-      ? this.store.recentBefore(msg.chatId, triggerId, effectiveIntent === 'ask' ? 2 : 1)
-          .findLast(m => m.isBot && triggerMessage.timestamp - m.timestamp <= FOLLOW_UP_WINDOW_MS && readable(m))
+      ? (personalChatIds.length > 1
+          ? personalChatIds
+              .flatMap((id) => this.store.recentBefore(id, triggerId, priorWindowLimit))
+              .sort((a, b) => a.timestamp - b.timestamp || a.id - b.id)
+              .slice(-priorWindowLimit)
+          : this.store.recentBefore(msg.chatId, triggerId, priorWindowLimit)
+        ).findLast(m => m.isBot && triggerMessage.timestamp - m.timestamp <= FOLLOW_UP_WINDOW_MS && readable(m))
       : targets.find(m => m.isBot);
 
     const primaryTarget = targets[0] ?? null;
@@ -716,10 +817,11 @@ export class SinoBridgeEngine {
 
     const ctx = retrieveContext(this.store, this.config.retrieval, {
       triggerMessage, intent: effectiveIntent, targets, priorReply, notes, terms, expandedTerms, readable,
-      ice: privateIce && this.config.iceId ? { id: this.config.iceId, groups, named: named.map(g => g.id) } : undefined,
+      personalChatIds,
+      ice: privatePersonal && this.config.iceId ? { id: this.config.iceId, groups, named: named.map(g => g.id) } : undefined,
     });
 
-    // Contextual media selection & extraction for unquoted questions (max 3 files, strictly ICE-isolated).
+    // Contextual media selection & extraction for unquoted questions (max 3 files, strictly ICE / Admin∩ICE isolated).
     let contextualExtractedDocs = false;
     if (!msg.quoted && !msg.isForwarded && effectiveIntent !== 'translate' && queryText !== '' && !targets.some((t) => isMediaAttachmentKind(t.kind))) {
       const contextual = await this.media.selectAndExtractContextual({
@@ -730,15 +832,19 @@ export class SinoBridgeEngine {
         query: queryText,
         context: ctx.messages,
         groupNames: Object.fromEntries(groups),
-        candidateChatIds: privateIce ? [msg.chatId, ...groups.keys()] : [msg.chatId],
-        iceAudience: privateIce && this.config.iceId ? { chatId: msg.chatId, iceId: this.config.iceId } : undefined,
+        candidateChatIds: privatePersonal ? [...personalChatIds, ...groups.keys()] : [msg.chatId],
+        iceAudience: privatePersonal && this.config.iceId ? { localChatIds: personalChatIds, iceId: this.config.iceId } : undefined,
         readable,
         formatSender: (m) => {
           const cm = this.auth.contextMessage(m);
           return cm.senderName || (cm.isBot ? this.config.botName : cm.senderId);
         },
         authorizedForIds: (ids) =>
-          privateIce ? this.auth.canUseIceSources(msg.chatId, groups, ids) : this.auth.isChatAuthorized(msg.chatId),
+          privateIce
+            ? this.auth.canUseIceSources(msg.chatId, groups, ids)
+            : privateAdmin
+              ? this.auth.canUseAdminSources(msg.chatId, groups, ids)
+              : this.auth.isChatAuthorized(msg.chatId),
         work,
       });
       if (contextual.status === 'unauthorized') {
@@ -766,7 +872,14 @@ export class SinoBridgeEngine {
       if (msg.quoted || targetRef.kind !== 'none' || targets.length > 0) return null;
       const prev = this.store.findPreviousRelevant(msg.chatId, triggerId, senderId);
       if (prev && prev.kind === 'document' && prev.mediaStatus !== 'skipped' && readable(prev)) return prev;
-      const last = this.store.recentBefore(msg.chatId, triggerId, 1)[0] ?? null;
+      const last = (
+        personalChatIds.length > 1
+          ? personalChatIds
+              .flatMap((id) => this.store.recentBefore(id, triggerId, 1))
+              .sort((a, b) => a.timestamp - b.timestamp || a.id - b.id)
+              .at(-1)
+          : this.store.recentBefore(msg.chatId, triggerId, 1)[0]
+      ) ?? null;
       if (last && !last.isBot && last.kind === 'document' && last.mediaStatus !== 'skipped' && readable(last)) return last;
       return null;
     })();
@@ -809,7 +922,9 @@ export class SinoBridgeEngine {
 
     const evidenceAuthorized = privateIce
       ? () => this.auth.canUseIceSources(msg.chatId, groups, ctx.sourceIds)
-      : () => this.auth.isChatAuthorized(msg.chatId);
+      : privateAdmin
+        ? () => this.auth.canUseAdminSources(msg.chatId, groups, ctx.sourceIds)
+        : () => this.auth.isChatAuthorized(msg.chatId);
     const context = ctx.messages.map((m) => {
       const projected = this.auth.contextMessage(m);
       if (!projected.isBot && projected.mediaExtract && !ctx.fullMediaIds.has(projected.id)) {
@@ -820,7 +935,11 @@ export class SinoBridgeEngine {
     const requesterName = requesterIsIce ? 'ICE' :
       msg.senderName ??
       requesterProfile?.displayName ??
-      context.findLast((m) => m.senderId === senderId && m.senderName)?.senderName ??
+      context.findLast((m) =>
+        !m.isBot &&
+        (m.senderId === senderId || (privateAdmin && this.auth.isAdmin({ jid: m.senderId }))) &&
+        m.senderName,
+      )?.senderName ??
       null;
 
     const promptTargets = isSelfInline
@@ -921,7 +1040,7 @@ export class SinoBridgeEngine {
       checkMemory && !resolved.skipMemoryAction
         ? finalOut.shouldConsolidate
           ? { mode: 'activate', scope: memoryScope!, extraIds: extraMemoryIds }
-          : { mode: 'seen', ownOnly: privateIce }
+          : { mode: 'seen', ownOnly: privatePersonal }
         : undefined;
 
     const outcome = await this.finishWithReply({

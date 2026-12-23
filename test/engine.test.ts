@@ -8,6 +8,7 @@ import { LlmError } from '../src/app/ports.ts';
 import { Transcriber } from '../src/app/transcriber.ts';
 import { BudgetLedger } from '../src/budget/ledger.ts';
 import { GEMINI_MODEL } from '../src/budget/pricing.ts';
+import { normalizeFeedbackEmoji } from '../src/domain/interaction.ts';
 import type { InboundMessage } from '../src/domain/types.ts';
 import { openDatabase } from '../src/memory/database.ts';
 import { Store } from '../src/memory/store.ts';
@@ -2402,5 +2403,372 @@ describe('Phase 4 contextual memory', () => {
     await engine.memory.idle();
     assert.equal(llm.consolidateCalls.length, 1, 'messages marked seen must reset the 30-message counter');
     assert.equal(store.countUnseenHumanMessages(groupId), 15);
+  });
+
+  it('unifies ADMIN_NUMBERS DMs with shared personal memory, cross-DM reading, and Admin ∩ ICE group isolation + revocation', async () => {
+    const admin1 = '5511999991111@s.whatsapp.net';
+    const admin2 = '5511999993333@s.whatsapp.net';
+    const otherAuth = '5511999994444@s.whatsapp.net';
+    const env = {
+      AUTHORIZED_NUMBERS: '5511999991111,5511999992222,5511999993333,5511999994444',
+      ICE_ID: '5511999992222',
+      ADMIN_NUMBERS: '5511999991111,5511999993333',
+      HISTORY_WINDOW_MESSAGES: '4',
+    };
+    const { engine, wa, llm, store, clock, budget, sink } = setup(env);
+
+    const dmFrom = (jid: string, id: string, text: string, more: Partial<InboundMessage> = {}) =>
+      groupMsg(jid, { chatType: 'direct', sender: { jid }, senderName: jid === ice ? 'ICE' : 'Daniel', messageId: id, text, ...more });
+
+    // 1. Unified personal memory (`admin`) across admin1 & admin2: own non-forwarded only, distinct from ICE.
+    llm.onConsolidate = async (input) => {
+      if (input.scope !== 'private') return { notes: null, usage: { inputTokens: 20, outputTokens: 5 } };
+      const kept = input.notes.map((n) => ({ ...n }));
+      for (const m of input.messages) {
+        kept.push({ text: `Fato pessoal: ${m.text ?? m.transcript}`, sources: [m.id] });
+      }
+      return { notes: kept, usage: { inputTokens: 30, outputTokens: 10 } };
+    };
+    await engine.onMessage(dmFrom(admin1, 'a1_fact', 'Meu voo para Xangai sai dia 20.', { timestamp: clock.now() }));
+    await engine.memory.idle();
+    assert.equal(llm.respondCalls.at(-1)!.requesterName, 'Daniel');
+    assert.notEqual(llm.respondCalls.at(-1)!.chatName, 'ICE');
+    assert.equal(store.memory('admin')?.notes.length, 1);
+
+    // Forwarded text and forwarded audio in admin2 must NEVER enter personal memory.
+    await engine.onMessage(dmFrom(admin2, 'a2_fwd', 'Boato encaminhado de terceiro', { isForwarded: true, timestamp: clock.now() + 1000 }));
+    wa.audios.set('a2_fwd_aud', { bytes: Uint8Array.of(9, 8, 7), mimeType: 'audio/ogg' });
+    await engine.onMessage(dmFrom(admin2, 'a2_fwd_aud', '', {
+      kind: 'audio', isForwarded: true, audio: { seconds: 3, mimeType: 'audio/ogg', mediaRef: 'a2_fwd_aud' }, timestamp: clock.now() + 2000,
+    }));
+    await engine.memory.idle();
+    assert.equal(store.memory('admin')?.notes.length, 1, 'forwarded messages must not enter Admin personal memory');
+
+    // Second own fact from admin2 merges into the SAME unified `admin` memory and is readable from admin1 (plus cross-DM reading).
+    await engine.onMessage(dmFrom(admin2, 'a2_fact', 'Hotel em Xangai é o Pudong Grand.', { timestamp: clock.now() + 3000 }));
+    await engine.memory.idle();
+    assert.equal(store.memory('admin')?.notes.length, 2);
+
+    await engine.onMessage(dmFrom(admin1, 'a1_ask_cross', 'Qual é o hotel em Xangai?', { timestamp: clock.now() + 4000 }));
+    const crossPrompt = llm.respondCalls.at(-1)!;
+    assert.ok(crossPrompt.memory?.some((line) => line.includes('Pudong Grand')), 'admin1 must read unified memory consolidated from admin2');
+    assert.ok(crossPrompt.context.some((m) => m.chatId === admin2 && m.waId === 'a2_fact'), 'admin1 must read messages across admin2 DM');
+
+    // ICE DM must NEVER see Admin DMs or Admin memory; Admin DMs must NEVER see ICE DM.
+    await engine.onMessage(dmFrom(ice, 'ice_priv', 'Segredo particular do ICE em Xangai.', { timestamp: clock.now() + 5000 }));
+    await engine.memory.idle();
+    await engine.onMessage(dmFrom(ice, 'ice_ask_xangai', 'O que há sobre Xangai?', { timestamp: clock.now() + 6000 }));
+    assert.ok(llm.respondCalls.at(-1)!.context.every((m) => m.chatId === ice), 'ICE must never read Admin DMs');
+    await engine.onMessage(dmFrom(admin2, 'a2_ask_secret', 'Qual o segredo particular do ICE?', { timestamp: clock.now() + 7000 }));
+    assert.ok(llm.respondCalls.at(-1)!.context.every((m) => m.chatId !== ice), 'Admin must never read ICE DM');
+
+    // 2. Group eligibility strictly restricted to `Admin ∩ ICE` with `ice_audience` on messages & notes.
+    const gBoth = 'both@g.us';
+    const gAdminOnly = 'admin_only@g.us';
+    const gIceOnly = 'ice_only@g.us';
+    wa.groups.set(gBoth, [{ jid: admin1 }, { jid: ice }]);
+    wa.groups.set(gAdminOnly, [{ jid: admin1 }]);
+    wa.groups.set(gIceOnly, [{ jid: ice }]);
+
+    await engine.onMessage(groupMsg(gBoth, { chatName: 'Porto', messageId: 'both_vis', senderName: 'Deborah', text: 'Navio Porto sai dia 25.', timestamp: clock.now() + 8000 }));
+    await engine.onMessage(groupMsg(gAdminOnly, { chatName: 'PrivadoAdmin', messageId: 'adm_only', senderName: 'Deborah', text: 'Navio secreto só Admin.', timestamp: clock.now() + 9000 }));
+    await engine.onMessage(groupMsg(gIceOnly, { chatName: 'PrivadoIce', messageId: 'ice_only', senderName: 'Deborah', text: 'Navio secreto só ICE.', timestamp: clock.now() + 10000 }));
+
+    // Message in gBoth while ICE is absent (admin1 stays) has ice_audience = NULL -> must stay invisible to Admin DM!
+    wa.groups.set(gBoth, [{ jid: admin1 }]);
+    await engine.onParticipantsChanged(gBoth, { action: 'remove', participants: [{ jid: ice }] });
+    await engine.onMessage(groupMsg(gBoth, { chatName: 'Porto', messageId: 'both_gap', senderName: 'Deborah', text: 'Navio durante ausência do ICE.', timestamp: clock.now() + 11000 }));
+    clock.advance(12_000);
+    wa.groups.set(gBoth, [{ jid: admin1 }, { jid: ice }]);
+    await engine.onParticipantsChanged(gBoth, { action: 'add', participants: [{ jid: ice }] });
+
+    // Own non-forwarded voice query from admin2 (even though admin1 is in gBoth!): sees ONLY gBoth's ICE-visible message!
+    wa.audios.set('a2_voice_q', { bytes: Uint8Array.of(4, 5, 6), mimeType: 'audio/ogg' });
+    llm.onTranscribe = async () => ({ text: 'O que Deborah falou do navio no grupo Porto?', lang: 'pt', usage: { inputTokens: 12, outputTokens: 6 } });
+    llm.onRespond = async () => ({ text: 'Navio Porto sai dia 25.', shouldConsolidate: false, usage: { inputTokens: 80, outputTokens: 20 } });
+    const rAdmin = await engine.onMessage(dmFrom(admin2, 'a2_q_navio', '', {
+      kind: 'audio', audio: { seconds: 3, mimeType: 'audio/ogg', mediaRef: 'a2_voice_q' }, timestamp: clock.now() + 1000,
+    }));
+    assert.equal(rAdmin.status, 'replied');
+    const qPrompt = llm.respondCalls.at(-1)!;
+    assert.equal(qPrompt.intent, 'ask');
+    assert.deepEqual(Object.keys(qPrompt.groupNames ?? {}), [gBoth]);
+    assert.ok(qPrompt.context.some((m) => m.waId === 'both_vis'));
+    assert.ok(!qPrompt.context.some((m) => m.waId === 'both_gap'), 'ice_audience gap must stay hidden from Admin DM');
+    assert.ok(!qPrompt.context.some((m) => m.chatId === gAdminOnly || m.chatId === gIceOnly));
+
+    // Non-Admin/non-ICE authorizer DM stays strictly local.
+    await engine.onMessage(dmFrom(otherAuth, 'oa_q', 'O que Deborah falou do navio?', { timestamp: clock.now() + 1500 }));
+    assert.ok(llm.respondCalls.at(-1)!.context.every((m) => m.chatId === otherAuth));
+
+    // 3. Immediate revocation on Admin removal (even mid-flight) and in continuations, while group stays active for ICE!
+    llm.onRespond = async () => {
+      wa.groups.set(gBoth, [{ jid: ice }]);
+      await engine.onParticipantsChanged(gBoth, { action: 'remove', participants: [{ jid: admin1 }] });
+      return { text: 'Should be blocked mid-flight', shouldConsolidate: false, usage: { inputTokens: 20, outputTokens: 5 } };
+    };
+    const rRace = await engine.onMessage(dmFrom(admin1, 'a1_race', 'O que Deborah falou do navio?', { timestamp: clock.now() + 2000 }));
+    assert.equal(rRace.status, 'denied');
+    assert.ok(!wa.sent.some((m) => m.text === 'Should be blocked mid-flight'));
+    assert.equal(store.getChat(gBoth)?.status, 'active', 'group permanence rule must stay untouched when ICE remains');
+
+    // Explicit continuation quoting rAdmin in admin2 must revoke the prior answer!
+    llm.onRespond = async () => ({ text: 'Sem acesso.', shouldConsolidate: false, usage: { inputTokens: 20, outputTokens: 5 } });
+    assert.equal(rAdmin.status, 'replied');
+    await engine.onMessage(dmFrom(admin2, 'a2_cont', 'continua sobre isso', {
+      timestamp: clock.now() + 3000,
+      quoted: { messageId: rAdmin.responseWaId, text: 'Navio Porto sai dia 25.', sender: { jid: [...wa.bot.ids][0]! } },
+    }));
+    const contPrompt = llm.respondCalls.at(-1)!;
+    assert.equal(contPrompt.targets.length, 0);
+    assert.equal(contPrompt.quotedFallbackText, null);
+    assert.ok(contPrompt.context.every((m) => m.chatId !== gBoth && m.waId !== rAdmin.responseWaId));
+
+    // Meanwhile ICE STILL queries gBoth normally!
+    await engine.onMessage(dmFrom(ice, 'ice_still', 'Deborah falou do navio?', { timestamp: clock.now() + 3500 }));
+    assert.ok(llm.respondCalls.at(-1)!.context.some((m) => m.waId === 'both_vis'));
+
+    // 4. Co-presence with 2 Admin numbers: removing admin1 keeps access while admin2 remains; removing ICE revokes immediately!
+    wa.groups.set(gBoth, [{ jid: admin1 }, { jid: admin2 }, { jid: ice }]);
+    await engine.onParticipantsChanged(gBoth, { action: 'add', participants: [{ jid: admin1 }, { jid: admin2 }] });
+    wa.groups.set(gBoth, [{ jid: admin2 }, { jid: ice }]);
+    await engine.onParticipantsChanged(gBoth, { action: 'remove', participants: [{ jid: admin1 }] });
+    await engine.onMessage(dmFrom(admin1, 'a1_still_co', 'O que Deborah falou do navio?', { timestamp: clock.now() + 4000 }));
+    assert.ok(llm.respondCalls.at(-1)!.context.some((m) => m.waId === 'both_vis'), 'co-presence holds while another Admin ID stays');
+
+    wa.groups.set(gBoth, [{ jid: admin2 }]);
+    await engine.onParticipantsChanged(gBoth, { action: 'remove', participants: [{ jid: ice }] });
+    await engine.onMessage(dmFrom(admin2, 'a2_no_ice', 'O que Deborah falou do navio?', { timestamp: clock.now() + 5000 }));
+    assert.ok(llm.respondCalls.at(-1)!.context.every((m) => m.chatId !== gBoth && m.waId !== rAdmin.responseWaId), 'ICE leaving must revoke Admin access');
+
+    // 5. Disconnect revokes immediately, and restarting WITHOUT ICE_ID keeps Admin DM memory/cross-DM while revoking all groups & continuations!
+    wa.groups.set(gBoth, [{ jid: admin2 }, { jid: ice }]);
+    await engine.onParticipantsChanged(gBoth, { action: 'add', participants: [{ jid: ice }] });
+    wa.connected = false;
+    engine.onDisconnect();
+    assert.equal(store.hasAdminPresence(gBoth), false);
+    assert.equal(store.hasIcePresence(gBoth, '5511999992222'), false);
+
+    wa.connected = true;
+    const noIceCfg = makeTestConfig({
+      AUTHORIZED_NUMBERS: '5511999991111,5511999992222,5511999993333',
+      ADMIN_NUMBERS: '5511999991111,5511999993333',
+    });
+    const engineNoIce = new SinoBridgeEngine({ store, wa, llm, budget, config: noIceCfg, clock, log: sink.logger });
+    await engineNoIce.onReconnect();
+    await engineNoIce.onMessage(dmFrom(admin2, 'a2_without_ice', 'continua sobre o navio e o hotel em Xangai', {
+      timestamp: clock.now() + 6000,
+      quoted: { messageId: rAdmin.responseWaId, text: 'Navio Porto sai dia 25.', sender: { jid: [...wa.bot.ids][0]! } },
+    }));
+    const noIcePrompt = llm.respondCalls.at(-1)!;
+    assert.equal(noIcePrompt.targets.length, 0, 'prior group-sourced reply must stay revoked without ICE_ID');
+    assert.ok(noIcePrompt.context.every((m) => m.chatId !== gBoth), 'without ICE_ID, Admin has zero group access');
+    assert.ok(noIcePrompt.memory?.some((line) => line.includes('Pudong Grand')), 'Admin unified personal memory remains available without ICE_ID');
+    assert.ok(noIcePrompt.context.some((m) => m.chatId === admin1), 'Admin cross-DM reading remains available without ICE_ID');
+    await engineNoIce.flushBatches();
+  });
+
+  it('supports contextual media selection across Admin DMs and Admin ∩ ICE groups with strict isolation', async () => {
+    const admin1 = '5511999991111@s.whatsapp.net';
+    const admin2 = '5511999993333@s.whatsapp.net';
+    const { engine, wa, llm, store, clock } = setup({
+      AUTHORIZED_NUMBERS: '5511999991111,5511999992222,5511999993333',
+      ICE_ID: '5511999992222',
+      ADMIN_NUMBERS: '5511999991111,5511999993333',
+    });
+    const dmFrom = (jid: string, id: string, text: string, more: Partial<InboundMessage> = {}) =>
+      groupMsg(jid, { chatType: 'direct', sender: { jid }, senderName: 'Daniel', messageId: id, text, ...more });
+
+    const gBoth = 'media_both@g.us';
+    const gAdminOnly = 'media_adm@g.us';
+    const gIceOnly = 'media_ice@g.us';
+    wa.groups.set(gBoth, [{ jid: admin1 }, { jid: ice }]);
+    wa.groups.set(gAdminOnly, [{ jid: admin1 }]);
+    wa.groups.set(gIceOnly, [{ jid: ice }]);
+
+    const putDoc = (ref: string, byte: number) => wa.mediaFiles.set(ref, { bytes: new Uint8Array([37, 80, 68, 70, byte]), mimeType: 'application/pdf' });
+    putDoc('ref_both', 1);
+    putDoc('ref_adm_only', 2);
+    putDoc('ref_ice_only', 3);
+    putDoc('ref_gap', 4);
+    putDoc('ref_dm1', 5);
+
+    await engine.onMessage(groupMsg(gBoth, {
+      chatName: 'Importação', messageId: 'doc_both', kind: 'document',
+      media: { mimeType: 'application/pdf', fileName: 'Fatura_Both.pdf', fileBytes: 5, mediaRef: 'ref_both' }, timestamp: clock.now(),
+    }));
+    await engine.onMessage(groupMsg(gAdminOnly, {
+      chatName: 'SoAdmin', messageId: 'doc_adm', kind: 'document',
+      media: { mimeType: 'application/pdf', fileName: 'Fatura_SoAdmin.pdf', fileBytes: 5, mediaRef: 'ref_adm_only' }, timestamp: clock.now() + 1000,
+    }));
+    await engine.onMessage(groupMsg(gIceOnly, {
+      chatName: 'SoIce', messageId: 'doc_ice', kind: 'document',
+      media: { mimeType: 'application/pdf', fileName: 'Fatura_SoIce.pdf', fileBytes: 5, mediaRef: 'ref_ice_only' }, timestamp: clock.now() + 2000,
+    }));
+    wa.groups.set(gBoth, [{ jid: admin1 }]);
+    await engine.onParticipantsChanged(gBoth, { action: 'remove', participants: [{ jid: ice }] });
+    await engine.onMessage(groupMsg(gBoth, {
+      chatName: 'Importação', messageId: 'doc_gap', kind: 'document',
+      media: { mimeType: 'application/pdf', fileName: 'Fatura_Ausencia.pdf', fileBytes: 5, mediaRef: 'ref_gap' }, timestamp: clock.now() + 3000,
+    }));
+    clock.advance(4000);
+    wa.groups.set(gBoth, [{ jid: admin1 }, { jid: ice }]);
+    await engine.onParticipantsChanged(gBoth, { action: 'add', participants: [{ jid: ice }] });
+
+    // Unopened doc persisted directly in admin1 DM should also be eligible from admin2!
+    store.ensureChat(admin1, 'direct', 'Daniel', clock.now());
+    store.setChatStatus(admin1, 'active', null, null, clock.now());
+    const dm1Doc = store.insertMessage({
+      chatId: admin1, waId: 'dm1_pdf', senderId: admin1, senderName: 'Daniel', timestamp: clock.now() + 500,
+      kind: 'document', text: null, lang: 'und', quotedWaId: null, quotedText: null, isBot: false, isForwarded: false,
+      audioSeconds: null, mediaRef: 'ref_dm1', mediaMime: 'application/pdf', mediaName: 'Planilha_Admin1.pdf',
+      mediaBytes: 5, mediaStatus: 'none', transcriptStatus: 'none',
+    }, clock.now() + 500);
+    const bothDoc = store.getMessageByWaId(gBoth, 'doc_both')!;
+
+    llm.onSelectMedia = async (input) => {
+      const names = input.candidates.map((c) => c.fileName);
+      assert.ok(names.includes('Fatura_Both.pdf'));
+      assert.ok(names.includes('Planilha_Admin1.pdf'));
+      assert.equal(names.includes('Fatura_SoAdmin.pdf'), false);
+      assert.equal(names.includes('Fatura_SoIce.pdf'), false);
+      assert.equal(names.includes('Fatura_Ausencia.pdf'), false);
+      return { selectedIds: [dm1Doc.id], usage: { inputTokens: 100, outputTokens: 10 } };
+    };
+    const rOk = await engine.onMessage(dmFrom(admin2, 'a2_sel', 'Quanto deu nas faturas?', { timestamp: clock.now() + 1000 }));
+    assert.equal(rOk.status, 'replied');
+    assert.equal(llm.extractMediaCalls.length, 1);
+
+    // Mid-flight Admin removal from gBoth right before extracting Fatura_Both.pdf aborts cleanly without extracting.
+    llm.onSelectMedia = async () => {
+      wa.groups.set(gBoth, [{ jid: ice }]);
+      await engine.onParticipantsChanged(gBoth, { action: 'remove', participants: [{ jid: admin1 }] });
+      return { selectedIds: [bothDoc.id], usage: { inputTokens: 100, outputTokens: 10 } };
+    };
+    const rDenied = await engine.onMessage(dmFrom(admin2, 'a2_sel_revoked', 'Abre a Fatura_Both também', { timestamp: clock.now() + 2000 }));
+    assert.equal(rDenied.status, 'denied');
+    assert.equal(llm.extractMediaCalls.length, 1, 'must not extract after Admin loses group presence');
+    assert.equal(store.getMessage(bothDoc.id)?.mediaStatus, 'none');
+    assert.ok(store.getMessage(bothDoc.id)?.mediaRef);
+    await engine.flushBatches();
+  });
+
+  it('records passive 👍/👎 reactions on persisted bot messages only, normalizing skin tones, roles, updates, removals, and LID links', async () => {
+    assert.equal(normalizeFeedbackEmoji('👍'), '👍');
+    assert.equal(normalizeFeedbackEmoji('👍🏻'), '👍');
+    assert.equal(normalizeFeedbackEmoji('👍🏿'), '👍');
+    assert.equal(normalizeFeedbackEmoji('👍\uFE0F'), '👍');
+    assert.equal(normalizeFeedbackEmoji('👎🏽'), '👎');
+    assert.equal(normalizeFeedbackEmoji('❤️'), null);
+    assert.equal(normalizeFeedbackEmoji(''), null);
+
+    const admin1 = '5511999991111@s.whatsapp.net';
+    const memberPhone = '8613800138000@s.whatsapp.net';
+    const memberLid = '333444@lid';
+    const { engine, wa, llm, store, clock, groupId } = setup({
+      AUTHORIZED_NUMBERS: '5511999991111,5511999992222',
+      ICE_ID: '5511999992222',
+      ADMIN_NUMBERS: '5511999991111',
+    });
+    wa.groups.set(groupId, [{ jid: admin1 }, { jid: ice }, { jid: memberLid }]);
+
+    // Bot answers a normal request (has request_id) and a help command (request_id = null).
+    const rReq = await engine.onMessage(groupMsg(groupId, { messageId: 'human_q', sender: { jid: admin1 }, text: '@SinoBridge resumo', timestamp: clock.now() }));
+    assert.equal(rReq.status, 'replied');
+    const botReqMsg = store.getMessageByWaId(groupId, rReq.responseWaId)!;
+
+    const rHelp = await engine.onMessage(groupMsg(groupId, { messageId: 'human_help', sender: { jid: ice }, text: '@SinoBridge help', timestamp: clock.now() + 1000 }));
+    assert.equal(rHelp.status, 'help_replied');
+    const botHelpMsg = store.getMessageByWaId(groupId, rHelp.responseWaId)!;
+
+    const sentBefore = wa.sent.length;
+    const llmBefore = llm.respondCalls.length;
+
+    // 1. Admin reacts 👍🏽 -> recorded with role='admin', normalized '👍', request_id populated.
+    const rec1 = await engine.onReaction({
+      chatId: groupId, chatType: 'group', targetMessageId: botReqMsg.waId,
+      sender: { jid: admin1 }, emoji: '👍🏽', timestamp: clock.now() + 2000, fromMe: false,
+    });
+    assert.deepEqual(rec1, { status: 'recorded', messageId: botReqMsg.id, requestId: rReq.requestId, emoji: '👍', role: 'admin' });
+
+    // 2. Admin changes 👍 -> 👎🏿: updates same row (max 1 active reaction per message + participant).
+    await engine.onReaction({
+      chatId: groupId, chatType: 'group', targetMessageId: botReqMsg.waId,
+      sender: { jid: admin1 }, emoji: '👎🏿', timestamp: clock.now() + 3000, fromMe: false,
+    });
+    let rows = store.listReactions(botReqMsg.id);
+    assert.equal(rows.length, 1);
+    assert.deepEqual(rows[0], {
+      chatId: groupId, messageId: botReqMsg.id, requestId: rReq.requestId,
+      participantId: admin1, participantRole: 'admin', emoji: '👎', timestamp: clock.now() + 3000,
+    });
+
+    // 3. Admin changes reaction to another emoji (❤️) -> deletes record!
+    const remOther = await engine.onReaction({
+      chatId: groupId, chatType: 'group', targetMessageId: botReqMsg.waId,
+      sender: { jid: admin1 }, emoji: '❤️', timestamp: clock.now() + 4000, fromMe: false,
+    });
+    assert.deepEqual(remOther, { status: 'removed', messageId: botReqMsg.id });
+    assert.equal(store.listReactions(botReqMsg.id).length, 0);
+
+    // 4. ICE reacts 👍🏻 to help reply (request_id = null), then removes reaction ('').
+    const recIce = await engine.onReaction({
+      chatId: groupId, chatType: 'group', targetMessageId: botHelpMsg.waId,
+      sender: { jid: ice }, emoji: '👍🏻', timestamp: clock.now() + 5000, fromMe: false,
+    });
+    assert.deepEqual(recIce, { status: 'recorded', messageId: botHelpMsg.id, requestId: null, emoji: '👍', role: 'ice' });
+    assert.equal(store.listReactions(botHelpMsg.id)[0]?.requestId, null);
+
+    const remIce = await engine.onReaction({
+      chatId: groupId, chatType: 'group', targetMessageId: botHelpMsg.waId,
+      sender: { jid: ice }, emoji: '', timestamp: clock.now() + 6000, fromMe: false,
+    });
+    assert.deepEqual(remIce, { status: 'removed', messageId: botHelpMsg.id });
+    assert.equal(store.listReactions(botHelpMsg.id).length, 0);
+
+    // 5. Member reacts initially via LID, then LID↔phone is learned and member updates to 👎 -> single collapsed row!
+    await engine.onReaction({
+      chatId: groupId, chatType: 'group', targetMessageId: botReqMsg.waId,
+      sender: { jid: memberLid }, emoji: '👍', timestamp: clock.now() + 7000, fromMe: false,
+    });
+    assert.equal(store.listReactions(botReqMsg.id)[0]?.participantRole, 'member');
+    engine.auth.registerIdentities([{ jid: memberLid, phone: '8613800138000' }]);
+    await engine.onReaction({
+      chatId: groupId, chatType: 'group', targetMessageId: botReqMsg.waId,
+      sender: { jid: memberPhone }, emoji: '👎', timestamp: clock.now() + 8000, fromMe: false,
+    });
+    rows = store.listReactions(botReqMsg.id);
+    assert.equal(rows.length, 1, 'resolved LID->phone update must not leave duplicate reaction rows');
+    assert.equal(rows[0]?.participantId, memberPhone);
+    assert.equal(rows[0]?.emoji, '👎');
+
+    // 6. Ignored cases: human message, unknown message, bot self-reaction, unauthorized DM, inactive group.
+    assert.equal((await engine.onReaction({
+      chatId: groupId, chatType: 'group', targetMessageId: 'human_q',
+      sender: { jid: admin1 }, emoji: '👍', timestamp: clock.now() + 9000, fromMe: false,
+    })).status, 'ignored');
+    assert.equal((await engine.onReaction({
+      chatId: groupId, chatType: 'group', targetMessageId: 'missing_wa_id',
+      sender: { jid: admin1 }, emoji: '👍', timestamp: clock.now() + 9000, fromMe: false,
+    })).status, 'ignored');
+    assert.equal((await engine.onReaction({
+      chatId: groupId, chatType: 'group', targetMessageId: botReqMsg.waId,
+      sender: { jid: admin1 }, emoji: '👍', timestamp: clock.now() + 9000, fromMe: true,
+    })).status, 'ignored');
+    assert.equal((await engine.onReaction({
+      chatId: '5511000000000@s.whatsapp.net', chatType: 'direct', targetMessageId: botReqMsg.waId,
+      sender: { jid: '5511000000000@s.whatsapp.net' }, emoji: '👍', timestamp: clock.now() + 9000, fromMe: false,
+    })).status, 'ignored');
+
+    wa.groups.set(groupId, [{ jid: memberPhone }]);
+    await engine.onParticipantsChanged(groupId, { action: 'remove', participants: [{ jid: admin1 }, { jid: ice }] });
+    assert.equal((await engine.onReaction({
+      chatId: groupId, chatType: 'group', targetMessageId: botReqMsg.waId,
+      sender: { jid: memberPhone }, emoji: '👍', timestamp: clock.now() + 10_000, fromMe: false,
+    })).status, 'ignored', 'unauthorized/pending_leave group must ignore reactions');
+
+    assert.equal(wa.sent.length, sentBefore, 'reactions must stay 100% passive with zero outgoing replies');
+    assert.equal(llm.respondCalls.length, llmBefore, 'reactions must trigger zero AI calls');
+    await engine.flushBatches();
   });
 });

@@ -21,6 +21,8 @@ interface RetrievalInput {
   priorReply?: StoredMessage;
   notes?: readonly StoredNote[];
   terms: string[];
+  /** Personal DM chats sharing the same private inbox (defaults to `[triggerMessage.chatId]`). */
+  personalChatIds?: readonly string[];
   ice?: { id: string; groups: ReadonlyMap<string, string>; named: readonly string[] };
   readable?: (m: StoredMessage) => boolean;
   expandedTerms?: readonly string[];
@@ -96,6 +98,8 @@ export function mergeFullMedia(
 export function retrieveContext(store: Store, cfg: Config['retrieval'], input: RetrievalInput) {
   const { triggerMessage, intent, terms, targets = [], priorReply, ice } = input;
   const { chatId } = triggerMessage;
+  const personalChats = input.personalChatIds?.length ? [...new Set(input.personalChatIds)] : [chatId];
+  const crossChat = Boolean(ice || personalChats.length > 1);
   const readable = input.readable ?? ((m: StoredMessage) => m.chatId === chatId);
   const target = targets[0];
   const history = intent !== 'translate';
@@ -129,7 +133,7 @@ export function retrieveContext(store: Store, cfg: Config['retrieval'], input: R
     conversationTokens += baseCost;
     evidence.add(m.id);
     if (fullMedia) chargeFullMedia(fullState, m, m, group, required);
-    if (ice && m.isBot) {
+    if (crossChat && m.isBot) {
       for (const id of store.requestByResponseMessage(m.id)?.sources ?? []) {
         if (store.getMessage(id)?.chatId !== chatId) evidence.add(id);
       }
@@ -163,8 +167,24 @@ export function retrieveContext(store: Store, cfg: Config['retrieval'], input: R
   // Protect the latest human update before a large memory or old sources can fill the prompt.
   const recent: StoredMessage[] = [];
   const recentLimit = history ? cfg.recentMessages : Math.min(cfg.recentMessages, 6);
-  for (const id of [chatId, ...related]) {
-    const window = store.recentBefore(id, triggerMessage.id, recentLimit, id === chatId ? undefined : ice?.id);
+  let latestPersonalHuman: StoredMessage | null = null;
+  for (const id of personalChats) {
+    const window = store.recentBefore(id, triggerMessage.id, recentLimit, undefined);
+    const lastHuman = window.findLast(m => !m.isBot) ?? null;
+    if (
+      lastHuman &&
+      (!latestPersonalHuman ||
+        lastHuman.timestamp > latestPersonalHuman.timestamp ||
+        (lastHuman.timestamp === latestPersonalHuman.timestamp && lastHuman.id > latestPersonalHuman.id))
+    ) {
+      latestPersonalHuman = lastHuman;
+    }
+    recent.push(...window);
+  }
+  add(latestPersonalHuman);
+  for (const id of related) {
+    if (personalChats.includes(id)) continue;
+    const window = store.recentBefore(id, triggerMessage.id, recentLimit, ice?.id);
     add(window.findLast(m => !m.isBot) ?? null);
     recent.push(...window);
   }
@@ -200,12 +220,12 @@ export function retrieveContext(store: Store, cfg: Config['retrieval'], input: R
   if (history) {
     const questionQuery = input.expandedTerms?.length ? buildFtsQuery([...terms, ...input.expandedTerms]) : query;
     if (questionQuery) {
-      for (const m of store.search(chatId, questionQuery, SEARCH_LIMIT)) add(m, { fullMedia: true });
+      for (const m of store.search(personalChats, questionQuery, SEARCH_LIMIT)) add(m, { fullMedia: true });
     }
     // Only quoted, previous and forwarded content adds terms beyond the request itself (summary only for media).
     const extra = targets.filter(m => m.id !== triggerMessage.id || m.isForwarded).flatMap(m => extractTerms(summaryBody(m)));
     const extraQuery = extra.length ? buildFtsQuery(extra) : null;
-    if (extraQuery) for (const m of store.search(chatId, extraQuery, SEARCH_LIMIT)) add(m);
+    if (extraQuery) for (const m of store.search(personalChats, extraQuery, SEARCH_LIMIT)) add(m);
   }
   const messages = [...picked.values()].sort((a, b) => a.timestamp - b.timestamp || a.id - b.id);
   return {

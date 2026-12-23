@@ -46,15 +46,32 @@ export class MemoryWorker {
     const { store, auth, config, clock, budget, llm, log, paused } = this.deps;
     const state = store.memory(scope);
     if (!state || state.cursor >= state.wanted) return false;
-    const personal = store.getChat(state.chatId)?.type === 'direct';
-    const authorized = async () => !paused() && await auth.isChatAuthorized(state.chatId) &&
-      (!personal || (scope === auth.iceMemoryScope && auth.isIce({ jid: state.chatId })));
+    const isIceScope = scope === auth.iceMemoryScope;
+    const isAdminScope = scope === auth.adminMemoryScope;
+    const personal = isIceScope || isAdminScope || store.getChat(state.chatId)?.type === 'direct';
+    const authorized = async () => {
+      if (paused() || !(await auth.isChatAuthorized(state.chatId))) return false;
+      if (!personal) return true;
+      if (isIceScope) return auth.isIce({ jid: state.chatId });
+      if (isAdminScope) return auth.isAdmin({ jid: state.chatId });
+      return false;
+    };
     if (!await authorized()) return false;
     const delta = store.memoryDelta(scope, state.cursor, state.wanted, Math.max(1, config.retrieval.recentMessages));
     const messages: StoredMessage[] = [];
     let next = state.cursor;
     let inputTokens = 300 + estimateTokens(JSON.stringify(state.notes));
     for (const item of delta) {
+      if (personal) {
+        const m = item.message;
+        const owns = isIceScope
+          ? auth.isIce({ jid: m.chatId }) && auth.isIce({ jid: m.senderId })
+          : isAdminScope && auth.isAdmin({ jid: m.chatId }) && auth.isAdmin({ jid: m.senderId });
+        if (m.isBot || m.isForwarded || !owns) {
+          next = item.seq;
+          continue;
+        }
+      }
       const summaryExtract = item.message.isBot
         ? item.message.mediaExtract
         : mediaExtractSummary(item.message.mediaExtract);
@@ -71,8 +88,8 @@ export class MemoryWorker {
       messages.push(summaryExtract !== projected.mediaExtract ? { ...projected, mediaExtract: summaryExtract } : projected);
     }
     if (!messages.length) {
-      store.saveMemory(scope, state.cursor, state.wanted, state.notes);
-      return false;
+      store.saveMemory(scope, state.cursor, next > state.cursor ? next : state.wanted, state.notes);
+      return next < state.wanted;
     }
     const model = GEMINI_MODEL;
     const maxOutputTokens = 4096;

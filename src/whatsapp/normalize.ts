@@ -5,6 +5,7 @@ import {
   BufferJSON,
   getContentType,
   normalizeMessageContent,
+  type BaileysEventMap,
   type Contact,
   type GroupParticipant,
   type LIDMapping,
@@ -16,7 +17,7 @@ import {
 } from 'baileys';
 import { isGroupJid, isLidJid, normalizeJid, phoneFromJid } from '../domain/identity.ts';
 import { classifyMediaAttachment } from '../domain/media.ts';
-import type { AudioInfo, InboundCall, InboundMessage, MediaInfo, MessageKind, PersonRef, QuotedRef } from '../domain/types.ts';
+import type { AudioInfo, InboundCall, InboundMessage, InboundReaction, MediaInfo, MessageKind, PersonRef, QuotedRef } from '../domain/types.ts';
 
 const IGNORED_CONTENT_TYPES = new Set<string>([
   'protocolMessage',
@@ -315,5 +316,39 @@ export function normalizeCall(ev: WACallEvent): InboundCall | null {
     chatId,
     isGroup: ev.isGroup === true || isGroupJid(chatId),
     isVideo: ev.isVideo === true,
+  };
+}
+
+/** Normalizes a Baileys v7 `messages.reaction` item into an InboundReaction. */
+export function normalizeReaction(
+  ev: BaileysEventMap['messages.reaction'][number],
+  opts: { nowMs?: number } = {},
+): InboundReaction | null {
+  const targetRemoteJid = ev.key?.remoteJid;
+  const targetMessageId = ev.key?.id;
+  if (!targetRemoteJid || !targetMessageId) return null;
+  if (targetRemoteJid === 'status@broadcast' || targetRemoteJid.endsWith('@newsletter')) return null;
+
+  const chatId = normalizeJid(targetRemoteJid);
+  const group = isGroupJid(chatId);
+  const reactorKey = (ev.reaction?.key ?? null) as WAMessageKey | null;
+  const fromMe = reactorKey?.fromMe === true;
+
+  const senderPrimary = group
+    ? (reactorKey?.participant ?? (fromMe ? chatId : null))
+    : (reactorKey?.remoteJid ?? targetRemoteJid);
+  if (!senderPrimary) return null;
+  const senderAlt = group
+    ? reactorKey?.participantAlt
+    : (reactorKey?.remoteJidAlt ?? ev.key?.remoteJidAlt);
+
+  return {
+    chatId,
+    chatType: group ? 'group' : 'direct',
+    targetMessageId,
+    sender: buildPersonRef(senderPrimary, senderAlt),
+    emoji: typeof ev.reaction?.text === 'string' ? ev.reaction.text : '',
+    timestamp: toTimestampMs(ev.reaction?.senderTimestampMs, opts.nowMs ?? Date.now()),
+    fromMe,
   };
 }

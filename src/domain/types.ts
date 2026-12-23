@@ -6,6 +6,8 @@ export type ChatType = 'group' | 'direct';
 export type MessageKind = 'text' | 'audio' | 'image' | 'video' | 'document' | 'sticker' | 'other';
 export type TranscriptStatus = 'none' | 'pending' | 'processing' | 'done' | 'failed' | 'skipped';
 export type MediaStatus = 'none' | 'processing' | 'done' | 'failed' | 'skipped';
+export type FeedbackEmoji = '👍' | '👎';
+export type ParticipantRole = 'admin' | 'ice' | 'member';
 
 /** A person as reported by the transport. `jid` may be a phone JID or a LID. */
 export interface PersonRef {
@@ -69,6 +71,19 @@ export interface InboundCall {
   chatId: string;
   isGroup: boolean;
   isVideo: boolean;
+}
+
+/** Normalized inbound reaction produced by a transport adapter. */
+export interface InboundReaction {
+  chatId: string;
+  chatType: ChatType;
+  targetMessageId: string;
+  sender: PersonRef;
+  /** Raw emoji text from the transport (empty string when the reaction was removed). */
+  emoji: string;
+  /** Unix epoch in milliseconds. */
+  timestamp: number;
+  fromMe: boolean;
 }
 
 /** A persisted message (primary source of memory). */

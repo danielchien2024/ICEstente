@@ -68,6 +68,7 @@ async function main(): Promise<void> {
 
   wa.bindHooks({
     onMessage: (m) => engine.onMessage(m),
+    onReaction: (r) => engine.onReaction(r),
     onCall: (c) => engine.onCall(c),
     onParticipantsChanged: (id, change) => engine.onParticipantsChanged(id, change),
     onDisconnect: () => engine.onDisconnect(),

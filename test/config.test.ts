@@ -67,4 +67,44 @@ describe('config', () => {
       },
     );
   });
+
+  it('parses optional ADMIN_NUMBERS and validates membership in AUTHORIZED_NUMBERS and separation from ICE_ID', () => {
+    assert.equal(loadConfig({}, 'linux', '/tmp').admins.size, 0);
+
+    const valid = loadConfig(
+      {
+        AUTHORIZED_NUMBERS: '5511999991111, 5511999992222, 8613800138888, 777888@lid',
+        ICE_ID: '5511999992222',
+        ADMIN_NUMBERS: '+55 (11) 99999-1111, 8613800138888, 777888@lid',
+      },
+      'linux',
+      '/tmp',
+    );
+    assert.deepEqual([...valid.admins].sort(), ['5511999991111', '777888@lid', '8613800138888']);
+
+    // Allowed without ICE_ID as long as every Admin entry is authorized.
+    const withoutIce = loadConfig(
+      { AUTHORIZED_NUMBERS: '5511999991111', ADMIN_NUMBERS: '5511999991111' },
+      'linux',
+      '/tmp',
+    );
+    assert.equal(withoutIce.iceId, null);
+    assert.equal(withoutIce.admins.has('5511999991111'), true);
+
+    // Rejects unauthorized Admin entry and Admin colliding with ICE_ID.
+    assert.throws(
+      () =>
+        loadConfig({
+          AUTHORIZED_NUMBERS: '5511999991111, 5511999992222',
+          ICE_ID: '5511999992222',
+          ADMIN_NUMBERS: '5511999992222, 5511000000000',
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof ConfigError);
+        assert.ok(err.problems.some((p) => p.includes('ADMIN_NUMBERS') && p.includes('ICE_ID')));
+        assert.ok(err.problems.some((p) => p.includes('ADMIN_NUMBERS') && p.includes('AUTHORIZED_NUMBERS')));
+        return true;
+      },
+    );
+  });
 });

@@ -15,6 +15,8 @@ export interface Config {
   authorizers: ReadonlySet<string>;
   /** Configured personal-memory principal. */
   iceId: string | null;
+  /** Optional phone digits and/or LID JIDs identifying the unified Admin principal (distinct from ICE). */
+  admins: ReadonlySet<string>;
   dmLang: Lang;
   unauthorizedGroupAction: 'leave' | 'ignore';
   leaveConfirmDelayMs: number;
@@ -129,6 +131,12 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
   const iceId = [...iceIds][0] ?? null;
   if (iceIds.size > 1 || (iceId && !authorizers.has(iceId))) problems.push('ICE_ID must identify one authorized person');
 
+  const admins = people('ADMIN_NUMBERS');
+  for (const admin of admins) {
+    if (!authorizers.has(admin)) problems.push(`ADMIN_NUMBERS: "${admin}" must be in AUTHORIZED_NUMBERS`);
+    if (iceId && admin === iceId) problems.push(`ADMIN_NUMBERS: "${admin}" must not coincide with ICE_ID`);
+  }
+
   const pairingRaw = env['WA_PAIRING_NUMBER']?.trim();
   let pairingNumber: string | null = null;
   if (pairingRaw) {
@@ -145,6 +153,7 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
     botName: str('BOT_NAME', 'ICEstente'),
     authorizers,
     iceId,
+    admins,
     dmLang: oneOf('DM_DEFAULT_LANG', ['pt', 'zh'] as const, 'pt'),
     unauthorizedGroupAction: oneOf('UNAUTHORIZED_GROUP_ACTION', ['leave', 'ignore'] as const, 'leave'),
     leaveConfirmDelayMs: num('LEAVE_CONFIRM_DELAY_MS', 10 * 60_000, { int: true }),

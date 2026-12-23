@@ -4,7 +4,24 @@ import type { Db } from './database.ts';
 import { transaction } from './database.ts';
 import { toIndexText } from './search.ts';
 import { phoneJid, refIds } from '../domain/identity.ts';
-import type { ChatType, DetectedLang, Intent, MediaStatus, MessageKind, PersonRef, StoredMessage, TranscriptStatus } from '../domain/types.ts';
+import type {
+  ChatType,
+  DetectedLang,
+  FeedbackEmoji,
+  Intent,
+  MediaStatus,
+  MessageKind,
+  ParticipantRole,
+  PersonRef,
+  StoredMessage,
+  TranscriptStatus,
+} from '../domain/types.ts';
+
+export const ADMIN_MEMORY_SCOPE = 'admin';
+
+export function isPersonalMemoryScope(scope: string): boolean {
+  return scope.startsWith('ice:') || scope === ADMIN_MEMORY_SCOPE;
+}
 
 export type ChatStatus = 'unknown' | 'active' | 'suspended' | 'pending_leave' | 'unauthorized' | 'left';
 
@@ -91,6 +108,16 @@ export interface StoredNote extends MemoryNote {
   audience?: string;
 }
 
+export interface StoredReaction {
+  chatId: string;
+  messageId: number;
+  requestId: number | null;
+  participantId: string;
+  participantRole: ParticipantRole;
+  emoji: FeedbackEmoji;
+  timestamp: number;
+}
+
 /** Repository over the SQLite database. All queries are scoped by chat (isolation). */
 export class Store {
   readonly db: Db;
@@ -136,6 +163,18 @@ export class Store {
     return !!this.get("SELECT 1 FROM chats WHERE id=? AND ice_member=? AND status='active' AND evaluated_at IS NOT NULL", chatId, principal);
   }
 
+  setAdminPresence(chatId: string, present: boolean): void {
+    this.run('UPDATE chats SET admin_present=? WHERE id=?', present ? 1 : null, chatId);
+  }
+
+  clearAdminPresence(): void {
+    this.run('UPDATE chats SET admin_present=NULL WHERE admin_present IS NOT NULL');
+  }
+
+  hasAdminPresence(chatId: string): boolean {
+    return !!this.get("SELECT 1 FROM chats WHERE id=? AND admin_present=1 AND status='active' AND evaluated_at IS NOT NULL", chatId);
+  }
+
   wasVisible(id: number, principal: string): boolean {
     return !!this.get('SELECT 1 FROM messages WHERE id=? AND ice_audience=?', id, principal);
   }
@@ -150,7 +189,7 @@ export class Store {
     const chat = this.get('SELECT memory_scope, memory_through FROM chats WHERE id=?', chatId);
     const through = Number(chat?.memory_through ?? 0);
     const firstUse = !chat?.memory_scope && through === 0;
-    const ownOnly = scope.startsWith('ice:') ? 1 : 0;
+    const ownOnly = isPersonalMemoryScope(scope) ? 1 : 0;
     const include = firstUse ? sources : extraIds;
     this.run(`INSERT OR IGNORE INTO memory_changes(scope,message_id)
       SELECT ?, id FROM (
@@ -273,6 +312,11 @@ export class Store {
   listGroups(statuses: readonly ChatStatus[]): ChatRow[] {
     const placeholders = statuses.map(() => '?').join(',');
     return this.all(`SELECT * FROM chats WHERE type = 'group' AND status IN (${placeholders}) ORDER BY id`, ...statuses).map(toChat);
+  }
+
+  listDirectChats(statuses: readonly ChatStatus[] = ['active']): ChatRow[] {
+    const placeholders = statuses.map(() => '?').join(',');
+    return this.all(`SELECT * FROM chats WHERE type = 'direct' AND status IN (${placeholders}) ORDER BY id`, ...statuses).map(toChat);
   }
 
   // ---------------------------------------------------------------- identity
@@ -516,10 +560,10 @@ export class Store {
     beforeId: number,
     limit: number,
     sinceTs: number,
-    audience?: { chatId: string; iceId: string },
+    audience?: { localChatIds: readonly string[]; iceId: string },
   ): StoredMessage[] {
     if (limit <= 0 || chatIds.length === 0) return [];
-    const localChatId = audience?.chatId ?? null;
+    const localChatIds = JSON.stringify(audience?.localChatIds ?? []);
     const iceId = audience?.iceId ?? null;
     return this.all(
       `SELECT * FROM messages
@@ -530,9 +574,9 @@ export class Store {
          AND kind IN ('image', 'document')
          AND COALESCE(media_status, 'none') = 'none'
          AND media_ref IS NOT NULL
-         AND (? IS NULL OR chat_id = ? OR ice_audience = ?)
+         AND (? IS NULL OR chat_id IN (SELECT value FROM json_each(?)) OR ice_audience = ?)
        ORDER BY ts DESC, id DESC LIMIT ?`,
-      JSON.stringify(chatIds), beforeId, sinceTs, iceId, localChatId, iceId, limit,
+      JSON.stringify(chatIds), beforeId, sinceTs, iceId, localChatIds, iceId, limit,
     ).map(toMessage);
   }
 
@@ -595,10 +639,10 @@ export class Store {
         transcript, lang, model, audioSha256 ?? null, id,
       );
       const dropped = this.get(
-        `DELETE FROM memory_changes WHERE message_id = ? AND scope LIKE 'ice:%'
+        `DELETE FROM memory_changes WHERE message_id = ? AND (scope LIKE 'ice:%' OR scope = ?)
            AND EXISTS (SELECT 1 FROM messages WHERE id = ? AND is_forwarded = 1)
          RETURNING scope`,
-        id, id,
+        id, ADMIN_MEMORY_SCOPE, id,
       );
       if (dropped?.['scope']) {
         const scope = String(dropped['scope']);
@@ -660,8 +704,10 @@ export class Store {
   }
 
   requestByResponseMessage(messageId: number) {
-    const r = this.get('SELECT target_message_id, sources FROM requests WHERE response_message_id = ?', messageId);
-    return r ? { targetMessageId: n(r.target_message_id), sources: r.sources ? JSON.parse(String(r.sources)) as number[] : [] } : null;
+    const r = this.get('SELECT id, target_message_id, sources FROM requests WHERE response_message_id = ?', messageId);
+    return r
+      ? { id: Number(r.id), targetMessageId: n(r.target_message_id), sources: r.sources ? JSON.parse(String(r.sources)) as number[] : [] }
+      : null;
   }
 
   /** Startup recovery (single-instance): immediately expires all interrupted pending requests. */
@@ -694,5 +740,69 @@ export class Store {
       patch.status, patch.reason ?? null, patch.targetMessageId ?? null, patch.responseLang ?? null, patch.responseMessageId ?? null,
       patch.sources ? JSON.stringify(patch.sources) : null, patch.model ?? null, patch.costMicros ?? 0, now, id,
     );
+  }
+
+  // ---------------------------------------------------------------- reactions
+  private reactionAliases(participantId: string, extraAliases: readonly string[], phone: string | null): string[] {
+    const set = new Set<string>([participantId, ...extraAliases]);
+    if (phone) {
+      for (const r of this.all('SELECT lid FROM identity_links WHERE phone = ?', phone)) {
+        set.add(String(r['lid']));
+      }
+    }
+    return [...set];
+  }
+
+  /** Inserts or replaces the active 👍/👎 reaction for (bot message, resolved participant), collapsing any prior LID alias. */
+  upsertReaction(r: StoredReaction, extraAliases: readonly string[] = [], phone: string | null = null): void {
+    transaction(this.db, () => {
+      const stale = this.reactionAliases(r.participantId, extraAliases, phone).filter((id) => id !== r.participantId);
+      if (stale.length > 0) {
+        this.run(
+          'DELETE FROM reactions WHERE message_id = ? AND participant_id IN (SELECT value FROM json_each(?))',
+          r.messageId,
+          JSON.stringify(stale),
+        );
+      }
+      this.run(
+        `INSERT INTO reactions (chat_id, message_id, request_id, participant_id, participant_role, emoji, ts)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (message_id, participant_id) DO UPDATE SET
+           chat_id = excluded.chat_id,
+           request_id = excluded.request_id,
+           participant_role = excluded.participant_role,
+           emoji = excluded.emoji,
+           ts = excluded.ts`,
+        r.chatId, r.messageId, r.requestId, r.participantId, r.participantRole, r.emoji, r.timestamp,
+      );
+    });
+  }
+
+  /** Deletes any active reaction for (bot message, resolved participant or its known LID aliases). */
+  deleteReaction(messageId: number, participantId: string, extraAliases: readonly string[] = [], phone: string | null = null): boolean {
+    const aliases = this.reactionAliases(participantId, extraAliases, phone);
+    return (
+      this.run(
+        'DELETE FROM reactions WHERE message_id = ? AND participant_id IN (SELECT value FROM json_each(?))',
+        messageId,
+        JSON.stringify(aliases),
+      ).changes > 0
+    );
+  }
+
+  listReactions(messageId?: number): StoredReaction[] {
+    const rows =
+      messageId === undefined
+        ? this.all('SELECT * FROM reactions ORDER BY ts ASC, message_id ASC, participant_id ASC')
+        : this.all('SELECT * FROM reactions WHERE message_id = ? ORDER BY ts ASC, participant_id ASC', messageId);
+    return rows.map((r) => ({
+      chatId: String(r['chat_id']),
+      messageId: Number(r['message_id']),
+      requestId: n(r['request_id']),
+      participantId: String(r['participant_id']),
+      participantRole: String(r['participant_role']) as ParticipantRole,
+      emoji: String(r['emoji']) as FeedbackEmoji,
+      timestamp: Number(r['ts']),
+    }));
   }
 }

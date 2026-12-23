@@ -1,6 +1,6 @@
 import { detectLang, hasHan, otherLang } from './text.ts';
 import { jidUser, normalizeJid, refIds } from './identity.ts';
-import type { ChatType, InboundMessage, Intent, Lang, TargetRef } from './types.ts';
+import type { ChatType, FeedbackEmoji, InboundMessage, Intent, Lang, TargetRef } from './types.ts';
 
 /**
  * Minimal deterministic trigger classifier (0 AI calls):
@@ -169,4 +169,16 @@ export function resolveResponseLang(input: ResponseLangInput): Lang {
   const p = input.requesterProfile;
   if (p && p.pt !== p.zh) return p.zh > p.pt ? 'zh' : 'pt';
   return oppositeTarget ?? input.dmLang;
+}
+
+const THUMBS_UP_RE = /^\u{1F44D}(?:\uFE0E|\uFE0F)?[\u{1F3FB}-\u{1F3FF}]?(?:\uFE0E|\uFE0F)?$/u;
+const THUMBS_DOWN_RE = /^\u{1F44E}(?:\uFE0E|\uFE0F)?[\u{1F3FB}-\u{1F3FF}]?(?:\uFE0E|\uFE0F)?$/u;
+
+/** Normalizes thumbs-up/down reactions (stripping skin-tone modifiers and variation selectors). */
+export function normalizeFeedbackEmoji(raw: string | null | undefined): FeedbackEmoji | null {
+  const text = raw?.trim();
+  if (!text) return null;
+  if (THUMBS_UP_RE.test(text)) return '👍';
+  if (THUMBS_DOWN_RE.test(text)) return '👎';
+  return null;
 }

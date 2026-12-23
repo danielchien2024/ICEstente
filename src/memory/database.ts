@@ -15,24 +15,53 @@ const MEDIA_COLUMNS: ReadonlyArray<readonly [string, string]> = [
   ['media_model', 'TEXT'],
 ];
 
-function ensureMediaColumns(db: Db): void {
-  const existing = new Set(
+const REACTIONS_DDL = `
+CREATE TABLE IF NOT EXISTS reactions (
+  chat_id TEXT NOT NULL REFERENCES chats(id),
+  message_id INTEGER NOT NULL REFERENCES messages(id),
+  request_id INTEGER REFERENCES requests(id),
+  participant_id TEXT NOT NULL,
+  participant_role TEXT NOT NULL CHECK (participant_role IN ('admin', 'ice', 'member')),
+  emoji TEXT NOT NULL CHECK (emoji IN ('👍', '👎')),
+  ts INTEGER NOT NULL,
+  PRIMARY KEY (message_id, participant_id)
+);
+CREATE INDEX IF NOT EXISTS idx_reactions_chat_ts ON reactions (chat_id, ts);
+CREATE INDEX IF NOT EXISTS idx_reactions_request ON reactions (request_id) WHERE request_id IS NOT NULL;
+`;
+
+function ensureAdditiveSchema(db: Db): void {
+  const existingMsgCols = new Set(
     (db.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>).map((c) => c.name),
   );
-  const missing = MEDIA_COLUMNS.filter(([name]) => !existing.has(name));
-  if (missing.length === 0) {
+  const missingMsgCols = MEDIA_COLUMNS.filter(([name]) => !existingMsgCols.has(name));
+  const existingChatCols = new Set(
+    (db.prepare('PRAGMA table_info(chats)').all() as Array<{ name: string }>).map((c) => c.name),
+  );
+  const missingAdminPresent = !existingChatCols.has('admin_present');
+  const hasReactions = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'reactions'").get(),
+  );
+
+  if (missingMsgCols.length === 0 && !missingAdminPresent && hasReactions) {
     db.exec(
       "CREATE INDEX IF NOT EXISTS idx_messages_media_sha256 ON messages (media_sha256) WHERE media_sha256 IS NOT NULL AND media_status = 'done'",
     );
+    db.exec('CREATE INDEX IF NOT EXISTS idx_reactions_chat_ts ON reactions (chat_id, ts)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_reactions_request ON reactions (request_id) WHERE request_id IS NOT NULL');
     return;
   }
   transaction(db, () => {
-    for (const [name, type] of missing) {
+    for (const [name, type] of missingMsgCols) {
       db.exec(`ALTER TABLE messages ADD COLUMN ${name} ${type}`);
     }
     db.exec(
       "CREATE INDEX IF NOT EXISTS idx_messages_media_sha256 ON messages (media_sha256) WHERE media_sha256 IS NOT NULL AND media_status = 'done'",
     );
+    if (missingAdminPresent) {
+      db.exec('ALTER TABLE chats ADD COLUMN admin_present INTEGER');
+    }
+    db.exec(REACTIONS_DDL);
   });
 }
 
@@ -44,7 +73,7 @@ export function openDatabase(file: string): Db {
     if (version !== 0 && version !== SCHEMA_VERSION) throw new Error(`Unsupported conversation schema: ${version}`);
     db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000');
     if (version === 0) transaction(db, () => db.exec(`${SCHEMA} PRAGMA user_version=${SCHEMA_VERSION}`));
-    else ensureMediaColumns(db);
+    else ensureAdditiveSchema(db);
     return db;
   } catch (error) {
     db.close();

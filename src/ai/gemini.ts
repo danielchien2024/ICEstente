@@ -364,7 +364,7 @@ export class GeminiLlmAdapter implements LlmPort {
       'Preserve fatos ainda válidos. Resolva revisões por autoria e data, distinguindo previsão de compromisso.',
       'Interprete referências como hoje e amanhã a partir da data local de cada mensagem.',
       'Cada nota deve citar os IDs originais que sustentam todo o seu conteúdo. Nunca invente IDs.',
-      'No privado registre apenas fatos sustentados pelas declarações de ICE. Diferencie encaminhamento e fala própria.',
+      'No privado registre apenas fatos sustentados pelas declarações do próprio solicitante. Diferencie encaminhamento e fala própria.',
       'Mantenha ICE em caracteres latinos. Retorne a lista completa revisada ou null quando nada mudou.',
     ].join(' ');
     const formatter = messageTimeFormatter(this.timeZone);
