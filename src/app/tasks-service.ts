@@ -2,35 +2,28 @@ import type { Config } from '../config.ts';
 import {
   createLocalClock,
   formatTaskCreated,
-  formatTaskDone,
   formatTaskInvalidId,
   formatTaskList,
-  formatTaskNotFound,
   formatTaskReminder,
+  formatTasksDone,
   formatTasksForPrompt,
   isCreatedBeforeLocalNine,
   isWeekday,
+  parseTaskCommand,
   pickMostRecentTaskChatId,
   resolveTaskLang,
   type LocalTimeParts,
   type StoredTask,
   type TaskCommand,
 } from '../domain/tasks.ts';
+import type { InboundMessage, Lang } from '../domain/types.ts';
 import type { Store } from '../memory/store.ts';
 import { TaskStore } from '../memory/tasks-store.ts';
 import type { AuthService } from './auth-service.ts';
-import type { Clock, Logger } from './ports.ts';
+import type { Clock, Logger, WhatsAppPort } from './ports.ts';
 
-export type SendTaskReply = (
-  chatId: string,
-  text: string,
-  replyToWaId?: string,
-  authorized?: () => Promise<boolean>,
-) => Promise<
-  | { status: 'sent'; id: number | null; waId: string }
-  | { status: 'unauthorized' }
-  | { status: 'send_failed'; error: string }
->;
+const TASK_MAX_AGE_MS = 10 * 60_000;
+const MAX_SEEN_WA_IDS = 200;
 
 export type TaskCommandOutcome =
   | { status: 'task_replied'; responseWaId: string }
@@ -39,42 +32,43 @@ export type TaskCommandOutcome =
 interface TaskServiceDeps {
   store: Store;
   auth: AuthService;
+  wa: WhatsAppPort;
   config: Config;
   clock: Clock;
   log: Logger;
   isStopping: () => boolean;
-  sendReply: SendTaskReply;
   enqueueChatTask: <T>(chatId: string, fn: () => Promise<T>) => Promise<T>;
 }
 
 /**
  * Isolated per-principal task service for Admin (unified DMs) and ICE DMs:
- * - Deterministic 0-token commands (`/t`, `/t <text>`, `/ok <id>`)
- * - Read-only prompt lines for non-translation, non-forwarded DM queries
- * - Weekday 09:00 local reminder (at most once per day per principal, no same-day retroactive fire)
+ * - Intercepts `/t`, `/t <text>`, `/ok <id...>` at 0 tokens outside conversation history/FTS5
+ * - Injects read-only open tasks into non-forwarded DM model queries when pending
+ * - Sends at most 1 weekday >= 09:00 local reminder per principal (compacting `#1..#N` on Mondays)
  */
 export class TaskService {
   private readonly store: Store;
   private readonly tasks: TaskStore;
   private readonly auth: AuthService;
+  private readonly wa: WhatsAppPort;
   private readonly config: Config;
   private readonly clock: Clock;
   private readonly log: Logger;
   private readonly isStopping: () => boolean;
-  private readonly sendReply: SendTaskReply;
   private readonly enqueueChatTask: TaskServiceDeps['enqueueChatTask'];
   private readonly localClock: (ms: number) => LocalTimeParts;
+  private readonly seenWaIds = new Set<string>();
   private reminderRun: Promise<string[]> | null = null;
 
   constructor(deps: TaskServiceDeps) {
     this.store = deps.store;
     this.tasks = new TaskStore(deps.store.db);
     this.auth = deps.auth;
+    this.wa = deps.wa;
     this.config = deps.config;
     this.clock = deps.clock;
     this.log = deps.log;
     this.isStopping = deps.isStopping;
-    this.sendReply = deps.sendReply;
     this.enqueueChatTask = deps.enqueueChatTask;
     this.localClock = createLocalClock(deps.config.timeZone);
   }
@@ -94,64 +88,36 @@ export class TaskService {
     return this.tasks.listOpenTasks(owner);
   }
 
-  promptLines(owner: string): string[] {
-    return formatTasksForPrompt(this.tasks.listOpenTasks(owner));
+  promptLines(owner: string | null): string[] {
+    return owner ? formatTasksForPrompt(this.tasks.listOpenTasks(owner)) : [];
   }
 
-  async executeCommand(input: {
-    owner: string;
-    chatId: string;
-    senderId: string;
-    replyToWaId: string;
-    cmd: TaskCommand;
-  }): Promise<TaskCommandOutcome> {
-    const { owner, chatId, senderId, replyToWaId, cmd } = input;
-    const authorized = () => this.isOwnerAuthorized(owner, chatId);
-    if (!(await authorized())) return { status: 'ignored', reason: this.unauthorizedReason() };
+  /** Intercepts own non-forwarded text task commands in Admin/ICE DMs before message persistence. */
+  async tryHandleDirectMessage(
+    msg: InboundMessage,
+    senderId: string,
+    now: number,
+    onMatch: () => void,
+  ): Promise<TaskCommandOutcome | null> {
+    if (msg.offline || msg.kind !== 'text' || msg.isForwarded) return null;
+    const owner = this.ownerForDirect(msg.chatId, senderId);
+    if (!owner) return null;
+    const cmd = parseTaskCommand(msg.text);
+    if (!cmd) return null;
 
-    const now = this.clock.now();
-    const profile = this.store.getProfile(senderId);
-    let replyText: string;
-
-    if (cmd.kind === 'list') {
-      const open = this.tasks.listOpenTasks(owner);
-      const lang = resolveTaskLang({
-        profile,
-        fallbackText: open.map((t) => t.text).join(' '),
-        dmLang: this.config.dmLang,
-      });
-      replyText = formatTaskList(open, lang);
-      this.log.info('task.listed', { owner, chatId, count: open.length });
-    } else if (cmd.kind === 'add') {
-      const created = this.tasks.createTask(owner, chatId, cmd.text, now);
-      const lang = resolveTaskLang({ text: created.text, profile, dmLang: this.config.dmLang });
-      replyText = formatTaskCreated(created, lang);
-      this.log.info('task.created', { owner, chatId, taskId: created.id, taskText: created.text });
-    } else if (cmd.id === null) {
-      const lang = resolveTaskLang({ profile, dmLang: this.config.dmLang });
-      replyText = formatTaskInvalidId(lang);
-      this.log.info('task.close_rejected', { owner, chatId, reason: 'invalid_id' });
-    } else {
-      const closed = this.tasks.closeTask(owner, cmd.id, now);
-      const lang = resolveTaskLang({
-        profile,
-        fallbackText: closed?.text ?? null,
-        dmLang: this.config.dmLang,
-      });
-      if (closed) {
-        replyText = formatTaskDone(closed.id, lang);
-        this.log.info('task.closed', { owner, chatId, taskId: closed.id });
-      } else {
-        replyText = formatTaskNotFound(cmd.id, lang);
-        this.log.info('task.close_rejected', { owner, chatId, taskId: cmd.id, reason: 'not_found' });
-      }
+    const dedupKey = `${msg.chatId}:${msg.messageId}`;
+    if (this.seenWaIds.has(dedupKey)) return { status: 'ignored', reason: 'duplicate' };
+    if (this.seenWaIds.size >= MAX_SEEN_WA_IDS) {
+      const oldest = this.seenWaIds.values().next().value;
+      if (oldest !== undefined) this.seenWaIds.delete(oldest);
     }
+    this.seenWaIds.add(dedupKey);
 
-    const sent = await this.sendReply(chatId, replyText, replyToWaId, authorized);
-    if (sent.status !== 'sent') {
-      return { status: 'ignored', reason: sent.status === 'unauthorized' ? this.unauthorizedReason() : 'send_failed' };
-    }
-    return { status: 'task_replied', responseWaId: sent.waId };
+    if (now - msg.timestamp > TASK_MAX_AGE_MS) return { status: 'ignored', reason: 'stale_message' };
+    onMatch();
+    return this.enqueueChatTask(msg.chatId, () =>
+      this.executeCommand({ owner, chatId: msg.chatId, senderId, replyToWaId: msg.messageId, cmd }),
+    );
   }
 
   /** Checks weekday >= 09:00 local time and sends at most 1 open-tasks summary per owner per day. */
@@ -164,10 +130,52 @@ export class TaskService {
     return run;
   }
 
+  private async executeCommand(input: {
+    owner: string;
+    chatId: string;
+    senderId: string;
+    replyToWaId: string;
+    cmd: TaskCommand;
+  }): Promise<TaskCommandOutcome> {
+    const { owner, chatId, senderId, replyToWaId, cmd } = input;
+    if (!(await this.isOwnerAuthorized(owner, chatId))) {
+      return { status: 'ignored', reason: this.auth.isConnected() ? 'unauthorized_dm' : 'disconnected' };
+    }
+
+    const now = this.clock.now();
+    const profile = this.store.getProfile(senderId);
+    const defaultLang = this.defaultLang(owner);
+    let replyText: string;
+
+    if (cmd.kind === 'list') {
+      const open = this.tasks.listOpenTasks(owner);
+      const lang = resolveTaskLang({ profile, fallbackText: open.map((t) => t.text).join(' '), defaultLang });
+      replyText = formatTaskList(open, lang);
+      this.log.info('task.listed', { owner, chatId, count: open.length });
+    } else if (cmd.kind === 'add') {
+      const created = this.tasks.createTask(owner, chatId, cmd.text, now);
+      const lang = resolveTaskLang({ text: created.text, profile, defaultLang });
+      replyText = formatTaskCreated(created, lang);
+      this.log.info('task.created', { owner, chatId, taskId: created.id, taskText: created.text });
+    } else if (cmd.ids.length === 0) {
+      replyText = formatTaskInvalidId(resolveTaskLang({ profile, defaultLang }));
+      this.log.info('task.close_rejected', { owner, chatId, reason: 'invalid_id' });
+    } else {
+      const { closed, missing } = this.tasks.deleteTasks(owner, cmd.ids);
+      replyText = formatTasksDone(closed, missing, resolveTaskLang({ profile, defaultLang }));
+      if (closed.length > 0) this.log.info('task.closed', { owner, chatId, taskIds: closed, missingIds: missing });
+      else this.log.info('task.close_rejected', { owner, chatId, taskIds: missing, reason: 'not_found' });
+    }
+
+    const sent = await this.sendDirect(chatId, replyText, replyToWaId);
+    return sent.status === 'sent'
+      ? { status: 'task_replied', responseWaId: sent.waId }
+      : { status: 'ignored', reason: 'send_failed' };
+  }
+
   private async runDailyReminders(): Promise<string[]> {
-    if (this.isStopping() || !this.auth.isConnected()) return [];
-    const owners = this.activeOwners();
-    if (owners.length === 0) return [];
+    const owners = [this.auth.adminMemoryScope, this.auth.iceMemoryScope].filter((s): s is string => Boolean(s));
+    if (owners.length === 0 || this.isStopping() || !this.auth.isConnected()) return [];
 
     const now = this.clock.now();
     const local = this.localClock(now);
@@ -179,70 +187,61 @@ export class TaskService {
       const kvKey = `task_reminder_date:${owner}`;
       if (this.store.getKv(kvKey) === local.date) continue;
 
-      const open = this.tasks.listOpenTasks(owner);
+      let open = this.tasks.listOpenTasks(owner);
       if (!open.some((t) => isCreatedBeforeLocalNine(this.localClock(t.createdAt), local.date))) {
         this.store.setKv(kvKey, local.date, now);
         continue;
       }
 
-      const targetChatId = pickMostRecentTaskChatId(open.filter((t) => this.isOwnerChat(owner, t.chatId)));
-      if (!targetChatId) continue;
+      const targetChatId = pickMostRecentTaskChatId(open)!;
+      if (!(await this.isOwnerAuthorized(owner, targetChatId))) continue;
+      if (local.weekday === 'Mon') open = this.tasks.compactTasks(owner);
 
-      const delivered = await this.enqueueChatTask(targetChatId, async () => {
-        if (this.store.getKv(kvKey) === local.date) return false;
-        const currentOpen = this.tasks.listOpenTasks(owner);
-        if (!currentOpen.some((t) => isCreatedBeforeLocalNine(this.localClock(t.createdAt), local.date))) {
-          this.store.setKv(kvKey, local.date, this.clock.now());
-          return false;
-        }
-        const personId = this.store.resolve({ jid: targetChatId }, this.clock.now()).personId;
-        const profile = this.store.getProfile(personId);
-        const lang = resolveTaskLang({
-          profile,
-          fallbackText: currentOpen.map((t) => t.text).join(' '),
-          dmLang: this.config.dmLang,
-        });
-        const sent = await this.sendReply(
-          targetChatId,
-          formatTaskReminder(currentOpen, lang),
-          undefined,
-          () => this.isOwnerAuthorized(owner, targetChatId),
-        );
-        if (sent.status !== 'sent') return false;
-        this.store.setKv(kvKey, local.date, this.clock.now());
-        this.log.info('task.reminder_sent', {
-          owner,
-          chatId: targetChatId,
-          date: local.date,
-          count: currentOpen.length,
-          waId: sent.waId,
-        });
-        return true;
+      const personId = this.store.resolve({ jid: targetChatId }, this.clock.now()).personId;
+      const lang = resolveTaskLang({
+        profile: this.store.getProfile(personId),
+        fallbackText: open.map((t) => t.text).join(' '),
+        defaultLang: this.defaultLang(owner),
       });
-      if (delivered) sentChats.push(targetChatId);
+      const sent = await this.sendDirect(targetChatId, formatTaskReminder(open, lang));
+      if (sent.status !== 'sent') continue;
+      this.store.setKv(kvKey, local.date, this.clock.now());
+      this.log.info('task.reminder_sent', {
+        owner,
+        chatId: targetChatId,
+        date: local.date,
+        count: open.length,
+        waId: sent.waId,
+      });
+      sentChats.push(targetChatId);
     }
 
     return sentChats;
   }
 
-  private activeOwners(): string[] {
-    const owners: string[] = [];
-    if (this.auth.adminMemoryScope) owners.push(this.auth.adminMemoryScope);
-    if (this.auth.iceMemoryScope) owners.push(this.auth.iceMemoryScope);
-    return owners;
+  private async sendDirect(
+    chatId: string,
+    text: string,
+    replyToWaId?: string,
+  ): Promise<{ status: 'sent'; waId: string } | { status: 'send_failed' }> {
+    try {
+      const sent = await this.wa.sendMessage(chatId, text, replyToWaId ? { replyToWaId } : undefined);
+      return { status: 'sent', waId: sent.waId };
+    } catch (err) {
+      this.log.warn('task.send_failed', { chatId, error: err instanceof Error ? err.message : String(err) });
+      return { status: 'send_failed' };
+    }
   }
 
-  private isOwnerChat(owner: string, chatId: string): boolean {
-    if (owner === this.auth.adminMemoryScope) return this.auth.isAdmin({ jid: chatId });
-    if (owner === this.auth.iceMemoryScope) return this.auth.isIce({ jid: chatId });
-    return false;
+  private defaultLang(owner: string): Lang {
+    return owner === this.auth.iceMemoryScope ? 'zh' : this.config.dmLang;
   }
 
   private async isOwnerAuthorized(owner: string, chatId: string): Promise<boolean> {
-    return this.isOwnerChat(owner, chatId) && (await this.auth.isChatAuthorized(chatId));
-  }
-
-  private unauthorizedReason(): string {
-    return this.auth.isConnected() ? 'unauthorized_dm' : 'disconnected';
+    const matchesOwner =
+      owner === this.auth.adminMemoryScope
+        ? this.auth.isAdmin({ jid: chatId })
+        : owner === this.auth.iceMemoryScope && this.auth.isIce({ jid: chatId });
+    return matchesOwner && (await this.auth.isChatAuthorized(chatId));
   }
 }

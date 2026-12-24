@@ -115,7 +115,7 @@ describe('domain/interaction', () => {
     );
   });
 
-  it('handles DM forwards, suffix `t`, natural instructions, lone mentions and ignores all stickers', () => {
+  it('handles DM forwards, natural instructions, lone mentions and ignores suffix `t` shortcut and stickers', () => {
     const dmOpts = { bot, chatType: 'direct' as const };
 
     // Forwarded text -> direct translation.
@@ -131,29 +131,22 @@ describe('domain/interaction', () => {
       classifyInteraction(msg({ chatType: 'direct', kind: 'audio', text: '', audio: { seconds: 12, mimeType: 'audio/ogg', mediaRef: 'r1' } }), dmOpts),
       { type: 'request', intent: 'explain', instruction: '', target: { kind: 'self' } },
     );
-    // DM suffix `t` (inline, bare previous, quoted, or replying to bot).
-    assert.deepEqual(classifyInteraction(msg({ chatType: 'direct', text: 'ola como vc esta t' }), dmOpts), {
-      type: 'request', intent: 'translate', instruction: 'ola como vc esta', target: { kind: 'self' },
-    });
-    assert.deepEqual(classifyInteraction(msg({ chatType: 'direct', text: '明天开会 @SinoBridge t' }), dmOpts), {
-      type: 'request', intent: 'translate', instruction: '明天开会', target: { kind: 'self' },
-    });
-    assert.deepEqual(classifyInteraction(msg({ chatType: 'direct', text: 't' }), dmOpts), {
-      type: 'request', intent: 'translate', instruction: '', target: { kind: 'previous' },
-    });
-    assert.deepEqual(classifyInteraction(msg({ chatType: 'direct', text: 't', quoted: { messageId: 'q_dm' } }), dmOpts), {
-      type: 'request', intent: 'translate', instruction: '', target: { kind: 'quoted', waId: 'q_dm' },
-    });
-    assert.deepEqual(
-      classifyInteraction(msg({ chatType: 'direct', text: 't', quoted: { messageId: 'b1', sender: { jid: '999000111@lid' } } }), dmOpts),
-      { type: 'request', intent: 'translate', instruction: '', target: { kind: 'quoted', waId: 'b1' } },
-    );
-    // Words ending in `t`, bare `help`, and legacy slash strings stay normal `ask` in DM.
-    for (const text of ['what', 'chat', 'help', '/status', '/t oi', 'Me explique melhor o último áudio', '这批货什么时候发？']) {
+    // Suffix `t` / bare `t` is NOT a direct-translate shortcut in DM (normal natural ask / quoted / continue).
+    for (const text of ['ola como vc esta t', 't', 'what', 'chat', 'help', '/status', '/t oi', 'Me explique melhor o último áudio', '这批货什么时候发？']) {
       assert.deepEqual(classifyInteraction(msg({ chatType: 'direct', text }), dmOpts), {
         type: 'request', intent: 'ask', instruction: text, target: { kind: 'none' },
       });
     }
+    assert.deepEqual(classifyInteraction(msg({ chatType: 'direct', text: '明天开会 @SinoBridge t' }), dmOpts), {
+      type: 'request', intent: 'ask', instruction: '明天开会 t', target: { kind: 'none' },
+    });
+    assert.deepEqual(classifyInteraction(msg({ chatType: 'direct', text: 't', quoted: { messageId: 'q_dm' } }), dmOpts), {
+      type: 'request', intent: 'ask', instruction: 't', target: { kind: 'quoted', waId: 'q_dm' },
+    });
+    assert.deepEqual(
+      classifyInteraction(msg({ chatType: 'direct', text: 't', quoted: { messageId: 'b1', sender: { jid: '999000111@lid' } } }), dmOpts),
+      { type: 'request', intent: 'continue', instruction: 't', target: { kind: 'quoted', waId: 'b1' } },
+    );
     assert.deepEqual(classifyInteraction(msg({ chatType: 'direct', text: '@SinoBridge help' }), dmOpts), { type: 'help' });
     // Lone @mention in DM targets previous message.
     assert.deepEqual(classifyInteraction(msg({ chatType: 'direct', text: '@SinoBridge', mentions: ['999000111@lid'] }), dmOpts), {
@@ -182,8 +175,8 @@ describe('domain/interaction', () => {
     assert.equal(resolveResponseLang({ intent: 'ask', instruction: '没听懂', chatType: 'group', dmLang: 'pt', requesterProfile: { pt: 0, zh: 10 }, targetLang: 'pt' }), 'zh');
     assert.equal(resolveResponseLang({ intent: 'explain', instruction: '', chatType: 'group', dmLang: 'pt', requesterProfile: { pt: 1, zh: 9 }, targetLang: 'und' }), 'zh');
 
-    // Direct chats default to dmLang (or instruction language when written natively; inline `<text> t` flips).
+    // Direct chats default to dmLang (or instruction language when written natively; forwarded text flips).
     assert.equal(resolveResponseLang({ intent: 'explain', instruction: '', chatType: 'direct', dmLang: 'zh', requesterProfile: { pt: 10, zh: 0 }, targetLang: 'pt' }), 'zh');
-    assert.equal(resolveResponseLang({ intent: 'translate', instruction: 'Bom dia', chatType: 'direct', dmLang: 'pt', requesterProfile: { pt: 10, zh: 0 }, targetLang: 'pt' }), 'zh');
+    assert.equal(resolveResponseLang({ intent: 'translate', instruction: '', chatType: 'direct', dmLang: 'pt', requesterProfile: { pt: 10, zh: 0 }, targetLang: 'pt' }), 'zh');
   });
 });

@@ -626,16 +626,15 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal((await engine.onMessage(dmMsg(dm1, '5511999991111', 'f1', { text: '合同价格改为12万人民币' }))).status, 'batched');
     assert.equal((await engine.onMessage(dmMsg(dm1, '5511999991111', 'f2', { text: '付款条件30%定金' }))).status, 'batched');
     const independent = await engine.onMessage(
-      dmMsg(dm1, '5511999991111', 'indep_tr', { isForwarded: false, text: 'Bom dia, tudo certo? t' }),
+      dmMsg(dm1, '5511999991111', 'indep_ask', { isForwarded: false, text: 'Bom dia, tudo certo?' }),
     );
     assert.equal(independent.status, 'replied');
     const prevBatchCall = llm.respondCalls.at(-2)!;
     const indepCall = llm.respondCalls.at(-1)!;
     assert.equal(prevBatchCall.targets.length, 2, 'forwarded batch must flush as its own request');
-    assert.equal(indepCall.intent, 'translate');
+    assert.equal(indepCall.intent, 'ask');
     assert.equal(indepCall.instruction, 'Bom dia, tudo certo?');
-    assert.equal(indepCall.targets.length, 1, 'independent command must NOT be merged into the forward batch');
-    assert.equal(indepCall.targets[0]?.text, 'Bom dia, tudo certo?', 'inline translation target strips trailing `t`');
+    assert.equal(indepCall.targets.length, 0, 'independent request must NOT be merged into the forward batch');
   });
 
   it('aborts in-flight group requests upon authorization loss and serializes concurrent requests without drops', async () => {

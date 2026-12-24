@@ -8,7 +8,6 @@ import { classifyInteraction, normalizeFeedbackEmoji, resolveResponseLang } from
 import { detectFileGenerationIntent, FILE_GEN_MAX_OUTPUT_TOKENS } from '../domain/file-gen.ts';
 import { refIds } from '../domain/identity.ts';
 import { inferMediaLang, isMediaAttachmentKind, mediaExtractSummary } from '../domain/media.ts';
-import { parseTaskCommand } from '../domain/tasks.ts';
 import { detectLang, estimateTokens, fold, truncate } from '../domain/text.ts';
 import type {
   DetectedLang,
@@ -174,8 +173,6 @@ export class SinoBridgeEngine {
       ...deps,
       auth: this.auth,
       isStopping: () => this.stopping,
-      sendReply: (chatId, text, replyToWaId, authorized) =>
-        this.sendAndStoreReply(chatId, text, replyToWaId, authorized),
       enqueueChatTask: (chatId, fn) => this.enqueueChatTask(chatId, fn),
     });
   }
@@ -294,12 +291,10 @@ export class SinoBridgeEngine {
     this.stopping = true;
   }
 
-  async processPendingLeaves(): Promise<string[]> {
-    return this.auth.processPendingLeaves();
-  }
-
-  async processTaskReminders(): Promise<string[]> {
-    return this.tasks.processDailyReminders();
+  /** Periodic engine maintenance (unauthorized group leaves and weekday task reminders). */
+  async runMaintenance(): Promise<void> {
+    await this.auth.processPendingLeaves();
+    await this.tasks.processDailyReminders();
   }
 
   async drainTranscriptions(): Promise<number> {
@@ -338,6 +333,10 @@ export class SinoBridgeEngine {
       senderId = check.identity.personId;
       this.store.ensureChat(msg.chatId, 'direct', msg.chatName ?? msg.senderName ?? null, now);
       this.store.setChatStatus(msg.chatId, 'active', null, null, now);
+      const taskOutcome = await this.tasks.tryHandleDirectMessage(msg, senderId, now, () => {
+        if (this.pendingBatches.has(msg.chatId)) void this.flushChatBatch(msg.chatId);
+      });
+      if (taskOutcome) return taskOutcome;
     } else {
       const status = await this.auth.checkGroupForMessage(msg.chatId, msg.chatName, msg.offline ? undefined : msg.timestamp);
       if (status !== 'active') return { status: 'ignored', reason: `group_${status}` };
@@ -346,19 +345,12 @@ export class SinoBridgeEngine {
 
     if (msg.quoted?.sender) this.store.resolve(msg.quoted.sender, now);
 
-    const taskOwner =
-      !msg.offline && msg.chatType === 'direct' && msg.kind === 'text' && !msg.isForwarded
-        ? this.tasks.ownerForDirect(msg.chatId, senderId)
-        : null;
-    const taskCmd = taskOwner ? parseTaskCommand(msg.text) : null;
-
-    const interaction =
-      msg.offline || taskCmd !== null
-        ? ({ type: 'none' } as const)
-        : classifyInteraction(msg, {
-            bot: this.wa.getBotIdentity(),
-            chatType: msg.chatType,
-          });
+    const interaction = msg.offline
+      ? ({ type: 'none' } as const)
+      : classifyInteraction(msg, {
+          bot: this.wa.getBotIdentity(),
+          chatType: msg.chatType,
+        });
 
     // Suppress redundant lone @mentions in DM while a forward batch or request is already processing.
     const isDmLoneMention =
@@ -404,27 +396,8 @@ export class SinoBridgeEngine {
     );
 
     if (!inserted.inserted) return { status: 'duplicate', messageId: inserted.id };
-    if (
-      !msg.isForwarded &&
-      lang !== 'und' &&
-      taskCmd === null &&
-      interaction.type !== 'help' &&
-      !(interaction.type === 'request' && interaction.instruction === '')
-    ) {
+    if (!msg.isForwarded && lang !== 'und' && interaction.type !== 'help' && !(interaction.type === 'request' && interaction.instruction === '')) {
       this.store.bumpLang(senderId, msg.senderName ?? null, lang, now);
-    }
-    if (taskCmd !== null) {
-      if (now - msg.timestamp > REQUEST_MAX_AGE_MS) return { status: 'ignored', reason: 'stale_message' };
-      if (this.pendingBatches.has(msg.chatId)) void this.flushChatBatch(msg.chatId);
-      return this.enqueueChatTask(msg.chatId, () =>
-        this.tasks.executeCommand({
-          owner: taskOwner!,
-          chatId: msg.chatId,
-          senderId,
-          replyToWaId: msg.messageId,
-          cmd: taskCmd,
-        }),
-      );
     }
     if (interaction.type === 'none') {
       if (
@@ -988,11 +961,10 @@ export class SinoBridgeEngine {
     const promptTargets = isSelfInline
       ? targets.map((m) => (m.id === triggerId ? { ...m, text: effectiveInstruction } : m))
       : targets;
-    const taskOwner =
-      privatePersonal && effectiveIntent !== 'translate' && !msg.isForwarded
-        ? this.tasks.ownerForDirect(msg.chatId, senderId)
-        : null;
-    const openTasks = taskOwner ? this.tasks.promptLines(taskOwner) : [];
+    const openTasks =
+      privatePersonal && !msg.isForwarded
+        ? this.tasks.promptLines(this.tasks.ownerForDirect(msg.chatId, senderId))
+        : [];
 
     // Generate response through centralized auth + budget boundary with bounded retries and truncation recovery.
     const estimatedInput =

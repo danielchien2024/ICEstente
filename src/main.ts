@@ -74,8 +74,7 @@ async function main(): Promise<void> {
     onDisconnect: () => engine.onDisconnect(),
     onReconnect: () => engine.onReconnect(),
     registerIdentities: (refs) => engine.auth.registerIdentities(refs),
-    processPendingLeaves: () => engine.processPendingLeaves(),
-    processTaskReminders: () => engine.processTaskReminders(),
+    runMaintenance: () => engine.runMaintenance(),
     drainTranscriptions: () => engine.drainTranscriptions(),
   });
 

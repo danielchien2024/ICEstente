@@ -161,7 +161,7 @@ async function createWaHarness(opts: {
     onDisconnect: () => engine.onDisconnect(),
     onReconnect: () => engine.onReconnect(),
     registerIdentities: (refs) => engine.auth.registerIdentities(refs),
-    processPendingLeaves: () => engine.processPendingLeaves(),
+    runMaintenance: () => engine.runMaintenance(),
     drainTranscriptions: () => engine.drainTranscriptions(),
   });
 
@@ -430,7 +430,7 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     wa.bindHooks({
       onMessage: async m => { received.push(m.messageId + (m.quoted?.text ?? '')); },
       onCall: noop, onParticipantsChanged: noop, onReconnect: noop, registerIdentities: () => {},
-      processPendingLeaves: noop, drainTranscriptions: noop,
+      runMaintenance: noop, drainTranscriptions: noop,
     });
     try {
       await wa.start();
