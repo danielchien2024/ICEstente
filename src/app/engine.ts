@@ -8,6 +8,7 @@ import { classifyInteraction, normalizeFeedbackEmoji, resolveResponseLang } from
 import { detectFileGenerationIntent, FILE_GEN_MAX_OUTPUT_TOKENS } from '../domain/file-gen.ts';
 import { refIds } from '../domain/identity.ts';
 import { inferMediaLang, isMediaAttachmentKind, mediaExtractSummary } from '../domain/media.ts';
+import { parseTaskCommand } from '../domain/tasks.ts';
 import { detectLang, estimateTokens, fold, truncate } from '../domain/text.ts';
 import type {
   DetectedLang,
@@ -39,6 +40,7 @@ import { AuthService, type ParticipantChange } from './auth-service.ts';
 import { finalizeGeneratedFileReply, type BuiltGeneratedFile } from './file-generator.ts';
 import { initialMediaMeta, MediaExtractor } from './media-extractor.ts';
 import { type Clock, type LlmPort, type Logger, type RespondOutput, type WhatsAppPort } from './ports.ts';
+import { TaskService } from './tasks-service.ts';
 import { Transcriber } from './transcriber.ts';
 
 type MessageOutcome =
@@ -47,6 +49,7 @@ type MessageOutcome =
   | { status: 'stored_silent'; messageId: number }
   | { status: 'batched'; messageId: number }
   | { status: 'help_replied'; responseWaId: string }
+  | { status: 'task_replied'; responseWaId: string }
   | { status: 'denied'; requestId: number; reason: string }
   | { status: 'replied'; requestId: number; responseWaId: string; responseLang: Lang; sources: number[]; costMicros: number }
   | { status: 'failed'; requestId: number; reason: string };
@@ -124,6 +127,7 @@ export class SinoBridgeEngine {
   readonly auth: AuthService;
   readonly transcriber: Transcriber;
   readonly media: MediaExtractor;
+  readonly tasks: TaskService;
   private readonly store: Store;
   private readonly wa: WhatsAppPort;
   private readonly llm: LlmPort;
@@ -166,6 +170,14 @@ export class SinoBridgeEngine {
       isChatActive: (chatId) => this.auth.isChatAuthorized(chatId),
     });
     this.media = new MediaExtractor(deps);
+    this.tasks = new TaskService({
+      ...deps,
+      auth: this.auth,
+      isStopping: () => this.stopping,
+      sendReply: (chatId, text, replyToWaId, authorized) =>
+        this.sendAndStoreReply(chatId, text, replyToWaId, authorized),
+      enqueueChatTask: (chatId, fn) => this.enqueueChatTask(chatId, fn),
+    });
   }
 
   /** Startup recovery (single instance): reconciles all orphaned reservations, transcripts, media, requests, and active groups. */
@@ -274,6 +286,7 @@ export class SinoBridgeEngine {
   async onReconnect(): Promise<void> {
     await this.auth.onReconnect();
     this.memory.wake();
+    await this.tasks.processDailyReminders();
   }
 
   /** Stops accepting new messages and passive transcriptions while letting in-flight work finish. */
@@ -283,6 +296,10 @@ export class SinoBridgeEngine {
 
   async processPendingLeaves(): Promise<string[]> {
     return this.auth.processPendingLeaves();
+  }
+
+  async processTaskReminders(): Promise<string[]> {
+    return this.tasks.processDailyReminders();
   }
 
   async drainTranscriptions(): Promise<number> {
@@ -329,12 +346,19 @@ export class SinoBridgeEngine {
 
     if (msg.quoted?.sender) this.store.resolve(msg.quoted.sender, now);
 
-    const interaction = msg.offline
-      ? ({ type: 'none' } as const)
-      : classifyInteraction(msg, {
-          bot: this.wa.getBotIdentity(),
-          chatType: msg.chatType,
-        });
+    const taskOwner =
+      !msg.offline && msg.chatType === 'direct' && msg.kind === 'text' && !msg.isForwarded
+        ? this.tasks.ownerForDirect(msg.chatId, senderId)
+        : null;
+    const taskCmd = taskOwner ? parseTaskCommand(msg.text) : null;
+
+    const interaction =
+      msg.offline || taskCmd !== null
+        ? ({ type: 'none' } as const)
+        : classifyInteraction(msg, {
+            bot: this.wa.getBotIdentity(),
+            chatType: msg.chatType,
+          });
 
     // Suppress redundant lone @mentions in DM while a forward batch or request is already processing.
     const isDmLoneMention =
@@ -380,8 +404,27 @@ export class SinoBridgeEngine {
     );
 
     if (!inserted.inserted) return { status: 'duplicate', messageId: inserted.id };
-    if (!msg.isForwarded && lang !== 'und' && interaction.type !== 'help' && !(interaction.type === 'request' && interaction.instruction === '')) {
+    if (
+      !msg.isForwarded &&
+      lang !== 'und' &&
+      taskCmd === null &&
+      interaction.type !== 'help' &&
+      !(interaction.type === 'request' && interaction.instruction === '')
+    ) {
       this.store.bumpLang(senderId, msg.senderName ?? null, lang, now);
+    }
+    if (taskCmd !== null) {
+      if (now - msg.timestamp > REQUEST_MAX_AGE_MS) return { status: 'ignored', reason: 'stale_message' };
+      if (this.pendingBatches.has(msg.chatId)) void this.flushChatBatch(msg.chatId);
+      return this.enqueueChatTask(msg.chatId, () =>
+        this.tasks.executeCommand({
+          owner: taskOwner!,
+          chatId: msg.chatId,
+          senderId,
+          replyToWaId: msg.messageId,
+          cmd: taskCmd,
+        }),
+      );
     }
     if (interaction.type === 'none') {
       if (
@@ -945,13 +988,19 @@ export class SinoBridgeEngine {
     const promptTargets = isSelfInline
       ? targets.map((m) => (m.id === triggerId ? { ...m, text: effectiveInstruction } : m))
       : targets;
+    const taskOwner =
+      privatePersonal && effectiveIntent !== 'translate' && !msg.isForwarded
+        ? this.tasks.ownerForDirect(msg.chatId, senderId)
+        : null;
+    const openTasks = taskOwner ? this.tasks.promptLines(taskOwner) : [];
 
     // Generate response through centralized auth + budget boundary with bounded retries and truncation recovery.
     const estimatedInput =
       PROMPT_OVERHEAD_TOKENS +
       ctx.estimatedTokens +
       estimateTokens(effectiveInstruction) +
-      estimateTokens(safeFallback);
+      estimateTokens(safeFallback) +
+      (openTasks.length ? estimateTokens(openTasks.join('\n')) : 0);
     let respondMaxOutput = fileIntent.active ? FILE_GEN_MAX_OUTPUT_TOKENS : 2048;
 
     const startedAt = this.clock.now();
@@ -978,6 +1027,7 @@ export class SinoBridgeEngine {
             quotedFallbackText: safeFallback,
             targetUnavailable,
             context, memory: ctx.memory, groupNames: ctx.groupNames,
+            ...(openTasks.length ? { tasks: openTasks } : {}),
             checkMemory,
             ...(fileIntent.active ? { allowFile: true } : {}),
             model,

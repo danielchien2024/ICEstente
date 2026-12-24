@@ -128,6 +128,19 @@ CREATE TABLE reactions (
 CREATE INDEX idx_reactions_chat_ts ON reactions (chat_id, ts);
 CREATE INDEX idx_reactions_request ON reactions (request_id) WHERE request_id IS NOT NULL;
 
+-- Per-principal tasks for Admin (unified) and ICE DMs (independent #ID sequences per owner).
+CREATE TABLE tasks (
+  owner TEXT NOT NULL,
+  id INTEGER NOT NULL,
+  chat_id TEXT NOT NULL REFERENCES chats(id),
+  text TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done')),
+  created_at INTEGER NOT NULL,
+  done_at INTEGER,
+  PRIMARY KEY (owner, id)
+);
+CREATE INDEX idx_tasks_owner_status ON tasks (owner, status, id);
+
 CREATE TABLE memory_changes (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   scope TEXT NOT NULL,

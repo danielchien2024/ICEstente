@@ -130,6 +130,8 @@ export interface ConsolidateInput {
 
 export interface RespondInput {
   memory?: readonly string[];
+  /** Read-only open tasks for the current Admin/ICE DM principal (omitted when empty or outside Admin/ICE DM). */
+  tasks?: readonly string[];
   groupNames?: Readonly<Record<string, string>>;
   chatId: string;
   chatType: ChatType;

@@ -30,6 +30,20 @@ CREATE INDEX IF NOT EXISTS idx_reactions_chat_ts ON reactions (chat_id, ts);
 CREATE INDEX IF NOT EXISTS idx_reactions_request ON reactions (request_id) WHERE request_id IS NOT NULL;
 `;
 
+const TASKS_DDL = `
+CREATE TABLE IF NOT EXISTS tasks (
+  owner TEXT NOT NULL,
+  id INTEGER NOT NULL,
+  chat_id TEXT NOT NULL REFERENCES chats(id),
+  text TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done')),
+  created_at INTEGER NOT NULL,
+  done_at INTEGER,
+  PRIMARY KEY (owner, id)
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_owner_status ON tasks (owner, status, id);
+`;
+
 function ensureAdditiveSchema(db: Db): void {
   const existingMsgCols = new Set(
     (db.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>).map((c) => c.name),
@@ -42,13 +56,17 @@ function ensureAdditiveSchema(db: Db): void {
   const hasReactions = Boolean(
     db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'reactions'").get(),
   );
+  const hasTasks = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'tasks'").get(),
+  );
 
-  if (missingMsgCols.length === 0 && !missingAdminPresent && hasReactions) {
+  if (missingMsgCols.length === 0 && !missingAdminPresent && hasReactions && hasTasks) {
     db.exec(
       "CREATE INDEX IF NOT EXISTS idx_messages_media_sha256 ON messages (media_sha256) WHERE media_sha256 IS NOT NULL AND media_status = 'done'",
     );
     db.exec('CREATE INDEX IF NOT EXISTS idx_reactions_chat_ts ON reactions (chat_id, ts)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_reactions_request ON reactions (request_id) WHERE request_id IS NOT NULL');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_owner_status ON tasks (owner, status, id)');
     return;
   }
   transaction(db, () => {
@@ -62,6 +80,7 @@ function ensureAdditiveSchema(db: Db): void {
       db.exec('ALTER TABLE chats ADD COLUMN admin_present INTEGER');
     }
     db.exec(REACTIONS_DDL);
+    db.exec(TASKS_DDL);
   });
 }
 

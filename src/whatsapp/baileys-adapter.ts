@@ -46,6 +46,7 @@ interface BaileysEngineHooks {
   onReconnect(): Promise<unknown>;
   registerIdentities(refs: readonly PersonRef[]): void;
   processPendingLeaves(): Promise<unknown>;
+  processTaskReminders?(): Promise<unknown>;
   drainTranscriptions(): Promise<unknown>;
 }
 
@@ -796,6 +797,13 @@ export class BaileysAdapter implements WhatsAppPort {
             this.log.error('wa.pending_leaves_failed', { error: err instanceof Error ? err.message : String(err) });
           }),
         );
+        if (this.hooks.processTaskReminders) {
+          this.trackTask(
+            this.hooks.processTaskReminders().catch((err) => {
+              this.log.error('wa.task_reminders_failed', { error: err instanceof Error ? err.message : String(err) });
+            }),
+          );
+        }
       }
       this.triggerDrain();
     }, MAINTENANCE_INTERVAL_MS);

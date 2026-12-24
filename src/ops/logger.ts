@@ -6,6 +6,7 @@ const LEVEL_RANK: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, er
 const CONTENT_KEYS = new Set([
   'text', 'transcript', 'instruction', 'reply', 'quotedText',
   'extract', 'mediaExtract', 'fileName', 'mediaName', 'caption', 'summary',
+  'taskText', 'task', 'tasks',
 ]);
 
 interface LoggerOptions {
