@@ -13,12 +13,12 @@ import type { Lang } from './types.ts';
  * intent detection, sanitization, validation, limits, and native in-memory `.csv`, `.xlsx`, and `.docx` assembly.
  */
 
-export const MAX_GENERATED_FILE_BYTES = 1024 * 1024;
-export const MAX_GENERATED_SHEETS = 5;
+const MAX_GENERATED_FILE_BYTES = 1024 * 1024;
+const MAX_GENERATED_SHEETS = 5;
 export const MAX_GENERATED_SHEET_ROWS = 500;
-export const MAX_GENERATED_SHEET_COLS = 30;
-export const MAX_GENERATED_DOC_SECTIONS = 40;
-export const MAX_GENERATED_DOC_BLOCKS = 300;
+const MAX_GENERATED_SHEET_COLS = 30;
+const MAX_GENERATED_DOC_SECTIONS = 40;
+const MAX_GENERATED_DOC_BLOCKS = 300;
 export const FILE_GEN_MAX_OUTPUT_TOKENS = 16_384;
 
 const UTF8_BOM = new Uint8Array([0xef, 0xbb, 0xbf]);
@@ -26,16 +26,16 @@ const ZIP_DOS_TIME = 0x0000;
 const ZIP_DOS_DATE = ((2026 - 1980) << 9) | (1 << 5) | 1; // 2026-01-01
 const SUMMARY_MAX_CHARS = 1200;
 
-export type GeneratedFileFormat = 'xlsx' | 'csv' | 'docx';
-export type SpreadsheetCell = string | number | boolean | null;
+type GeneratedFileFormat = 'xlsx' | 'csv' | 'docx';
+type SpreadsheetCell = string | number | boolean | null;
 
-export interface GeneratedSheet {
+interface GeneratedSheet {
   name: string;
   headers: string[];
   rows: SpreadsheetCell[][];
 }
 
-export type GeneratedDocBlock =
+type GeneratedDocBlock =
   | { type: 'paragraph' | 'bullet' | 'numbered'; text: string }
   | { type: 'table'; headers: string[]; rows: SpreadsheetCell[][] };
 
@@ -44,7 +44,7 @@ interface GeneratedDocSection {
   blocks: GeneratedDocBlock[];
 }
 
-export interface GeneratedDocument {
+interface GeneratedDocument {
   title?: string | null;
   subtitle?: string | null;
   sections: GeneratedDocSection[];
@@ -82,7 +82,7 @@ interface FileGenerationIntent {
   requestedCsv: boolean;
 }
 
-export const GENERATED_FILE_MIMES: Readonly<Record<GeneratedFileFormat, string>> = {
+const GENERATED_FILE_MIMES: Readonly<Record<GeneratedFileFormat, string>> = {
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   csv: 'text/csv',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -101,13 +101,13 @@ export function detectFileGenerationIntent(query: string, ctx: { hasDocument?: b
 }
 
 /** Strips characters illegal in XML 1.0 and replaces lone UTF-16 surrogates. */
-export function sanitizeXmlText(text: string): string {
+function sanitizeXmlText(text: string): string {
   // eslint-disable-next-line no-control-regex
   return text.toWellFormed().replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '');
 }
 
 /** XML-escapes text after stripping XML 1.0 illegal control characters. */
-export function escapeXml(text: string): string {
+function escapeXml(text: string): string {
   return sanitizeXmlText(text)
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')

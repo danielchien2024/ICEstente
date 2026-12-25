@@ -25,6 +25,8 @@ describe('identity & presence-based authorization', () => {
     assert.equal(normalizePhone('123'), null);
 
     const auths = new Set(['5511999991111', '888888@lid']);
+    assert.equal(isAuthorizer({ jid: AUTH_JID, phone: '5511999991111' }, auths), true);
+    // Exact configured digits only (no implicit 9th-digit equivalence).
     assert.equal(isAuthorizer({ jid: '551199991111@s.whatsapp.net', phone: '551199991111' }, auths), false);
     assert.equal(evaluateGroupAccess(null, auths).status, 'uncertain');
     assert.equal(evaluateGroupAccess([], auths).status, 'uncertain');

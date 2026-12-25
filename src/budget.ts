@@ -13,7 +13,7 @@ interface ModelPrice {
   outputPerMTok: number;
 }
 
-export type PriceTable = Readonly<Record<string, ModelPrice>>;
+type PriceTable = Readonly<Record<string, ModelPrice>>;
 
 // Text, audio, selection, responses, and memory use hydrogen; image/document extraction uses neon.
 export const PRICING: PriceTable = {
@@ -71,7 +71,7 @@ interface BudgetLedgerOptions {
   monthlyBudgetUsd?: number;
 }
 
-export interface ReserveInput {
+interface ReserveInput {
   task: 'transcribe' | 'respond' | 'consolidate' | 'extract_media' | 'select_media';
   model: string;
   passive: boolean;

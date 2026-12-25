@@ -32,7 +32,7 @@ import type { Clock, Logger, WhatsAppPort } from './ports.ts';
 const COMMAND_MAX_AGE_MS = 10 * 60_000;
 const MAX_SEEN_WA_IDS = 200;
 
-export type PersonalCommandOutcome =
+type PersonalCommandOutcome =
   | { status: 'task_replied'; responseWaId: string }
   | { status: 'schedule_replied'; responseWaId: string }
   | { status: 'ignored'; reason: string };

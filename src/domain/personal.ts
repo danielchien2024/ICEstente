@@ -4,7 +4,7 @@ import type { ChatType, Lang } from './types.ts';
 
 /** Pure domain rules, parsers, and formatters for Admin and ICE personal tasks & scheduled messages (0 I/O). */
 
-export type TaskCommand =
+type TaskCommand =
   | { kind: 'list' }
   | { kind: 'add'; text: string }
   | { kind: 'done'; ids: number[] };
@@ -17,7 +17,7 @@ export interface StoredTask {
   createdAt: number;
 }
 
-export type ScheduleCommand =
+type ScheduleCommand =
   | { kind: 'list' }
   | { kind: 'cancel'; ids: number[] };
 
