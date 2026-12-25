@@ -127,8 +127,8 @@ interface RequestInput {
 export class ICEstenteEngine {
   readonly auth: AuthService;
   readonly memory: MemoryWorker;
-  readonly media: MediaService;
-  readonly personal: PersonalService;
+  private readonly media: MediaService;
+  private readonly personal: PersonalService;
   private readonly store: Store;
   private readonly wa: WhatsAppPort;
   private readonly llm: LlmPort;
@@ -617,9 +617,8 @@ export class ICEstenteEngine {
       return new RegExp(`${left}${RegExp.escape(f)}${right}`, 'u').test(question);
     });
     const eligibleGroups = new Map(eligible.map((g) => [g.id, g.name ?? 'grupo sem nome']));
-    const searchGroups = named.length === 1
-      ? new Map(named.map((g) => [g.id, g.name ?? 'grupo sem nome']))
-      : eligibleGroups;
+    const namedIds = named.map((g) => g.id);
+    const searchGroupIds = namedIds.length > 0 ? namedIds : [...eligibleGroups.keys()];
     const readable = this.auth.evidence(msg.chatId, accessScope, eligibleGroups);
 
     targets = targets.filter(readable).map((m) => this.auth.contextMessage(m));
@@ -666,7 +665,7 @@ export class ICEstenteEngine {
     const ctx = retrieveContext(this.store, this.config.retrieval, {
       triggerMessage, intent: effectiveIntent, targets, priorReply, notes, terms: extractTerms(queryText), readable,
       personalChatIds,
-      ice: privatePersonal && this.config.iceId ? { id: this.config.iceId, groups: searchGroups, named: named.map((g) => g.id) } : undefined,
+      ice: privatePersonal && this.config.iceId ? { id: this.config.iceId, groups: eligibleGroups, named: namedIds } : undefined,
     });
 
     let contextualExtractedDocs = false;
@@ -678,8 +677,8 @@ export class ICEstenteEngine {
         requestTimestamp: triggerMessage.timestamp,
         query: queryText,
         context: ctx.messages,
-        groupNames: Object.fromEntries(searchGroups),
-        candidateChatIds: privatePersonal ? [...personalChatIds, ...searchGroups.keys()] : [msg.chatId],
+        groupNames: Object.fromEntries(eligibleGroups),
+        candidateChatIds: privatePersonal ? [...personalChatIds, ...searchGroupIds] : [msg.chatId],
         iceAudience: privatePersonal && this.config.iceId ? { localChatIds: personalChatIds, iceId: this.config.iceId } : undefined,
         readable,
         formatSender: (m) => {
@@ -1166,6 +1165,6 @@ export class ICEstenteEngine {
     const key = `budget_notice:${chatId}:${reason}:${period}`;
     if (this.store.getKv(key) !== null) return;
     const sent = await this.sendAndStoreReply(chatId, budgetExceededReply(lang), replyToWaId);
-    if (sent.status === 'sent') this.store.setKvOnce(key, '1');
+    if (sent.status === 'sent') this.store.setKv(key, '1');
   }
 }

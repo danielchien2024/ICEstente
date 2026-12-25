@@ -84,7 +84,11 @@ describe('memory v1, bilingual search & selective retrieval', () => {
     assert.deepEqual(store.search('g1@g.us', buildFtsQuery(['发票'])!, 10).map((m) => m.id), [mAudio.id]);
     assert.deepEqual(store.search('g1@g.us', buildFtsQuery(['fornecedores', 'reunioes'])!, 10).map((m) => m.id), [mSupplier.id]);
 
-    // Unified Han bigram extraction matches long Chinese sentences in FTS5, topics, and author boost.
+    // Unified Han bigram extraction handles 2+ char runs (including 3-4 char runs with particles) & drops stop-only pairs.
+    assert.deepEqual(extractTerms('发货了吗'), ['发货', '货了']);
+    assert.deepEqual(extractTerms('王明呢'), ['王明', '明呢']);
+    assert.deepEqual(extractTerms('钱'), ['钱']);
+    assert.deepEqual(extractTerms('的'), []);
     const zhTerms = extractTerms('帮我看看王明关于合同发票说了什么');
     assert.ok(zhTerms.includes('王明') && zhTerms.includes('合同') && zhTerms.includes('发票'));
     assert.ok(store.search('g1@g.us', buildFtsQuery(zhTerms)!, 10).some((m) => m.id === mContract.id));

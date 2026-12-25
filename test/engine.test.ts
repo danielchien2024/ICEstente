@@ -160,6 +160,8 @@ describe('ICEstenteEngine (offline end-to-end)', () => {
     assert.equal(quotedCrossCall.targetUnavailable, false);
     assert.ok(quotedCrossCall.targets.some((m) => m.waId === priorSzReplyWaId));
     assert.ok(quotedCrossCall.context.some((m) => m.waId === 'm_shared'));
+    assert.equal(quotedCrossCall.groupNames?.[gShared], 'Maré');
+    assert.equal(quotedCrossCall.groupNames?.[gIceOnly], '深圳工厂');
 
     await engine.onMessage(makeDmMsg(AUTH_JID, { text: 'Nota do Admin sobre Maré', timestamp: clock.now() + 2000 }));
     await engine.onMessage(makeDmMsg(ADMIN2, { text: 'Como ficou Maré e 深圳工厂?', timestamp: clock.now() + 3000 }));

@@ -21,7 +21,6 @@ import {
   type ScheduleSpec,
   type ScheduleTarget,
   type StoredSchedule,
-  type StoredTask,
 } from '../domain/personal.ts';
 import { resolvePersonalLang } from '../domain/text.ts';
 import type { InboundMessage, Lang } from '../domain/types.ts';
@@ -73,8 +72,7 @@ export class PersonalService {
   private readonly sendAndStore: SendAndStore;
   private readonly localClock: LocalClock;
   private readonly seenWaIds = new Set<string>();
-  private reminderRun: Promise<string[]> | null = null;
-  private scheduleRun: Promise<void> | null = null;
+  private maintenanceRun: Promise<void> | null = null;
 
   constructor(deps: PersonalServiceDeps) {
     this.store = deps.store;
@@ -89,16 +87,8 @@ export class PersonalService {
     this.localClock = createLocalClock(deps.config.timeZone);
   }
 
-  listOpenTasks(owner: string): StoredTask[] {
-    return this.store.listOpenTasks(owner);
-  }
-
   promptTaskLines(owner: string): string[] {
     return formatTasksForPrompt(this.store.listOpenTasks(owner));
-  }
-
-  listPendingSchedules(owner: string): StoredSchedule[] {
-    return this.store.listPendingSchedules(owner);
   }
 
   private defaultLang(owner: string): Lang {
@@ -260,7 +250,7 @@ export class PersonalService {
 
   /** Removes a just-created schedule when its DM confirmation fails to send or is denied. */
   rollbackSchedule(schedule: StoredSchedule): void {
-    if (this.store.deleteSchedule(schedule.owner, schedule.id)) {
+    if (this.store.deleteSchedules(schedule.owner, [schedule.id]).deleted.length > 0) {
       this.log.warn('schedule.rolled_back', {
         owner: schedule.owner,
         targetChatId: schedule.targetChatId,
@@ -270,38 +260,26 @@ export class PersonalService {
   }
 
   /** Periodic/reconnect maintenance: daily task reminders + due scheduled messages + Monday 09:00 compaction. */
-  async runMaintenance(): Promise<void> {
-    await this.processDailyReminders();
-    await this.processDueSchedulesAndCompact();
-  }
-
-  processDailyReminders(): Promise<string[]> {
-    if (this.reminderRun) return this.reminderRun;
-    const run = this.runDailyReminders().finally(() => {
-      if (this.reminderRun === run) this.reminderRun = null;
+  runMaintenance(): Promise<void> {
+    if (this.maintenanceRun) return this.maintenanceRun;
+    const run = (async () => {
+      await this.runDailyReminders();
+      await this.runDueSchedulesAndCompact();
+    })().finally(() => {
+      if (this.maintenanceRun === run) this.maintenanceRun = null;
     });
-    this.reminderRun = run;
+    this.maintenanceRun = run;
     return run;
   }
 
-  processDueSchedulesAndCompact(): Promise<void> {
-    if (this.scheduleRun) return this.scheduleRun;
-    const run = this.runDueSchedulesAndCompact().finally(() => {
-      if (this.scheduleRun === run) this.scheduleRun = null;
-    });
-    this.scheduleRun = run;
-    return run;
-  }
-
-  private async runDailyReminders(): Promise<string[]> {
+  private async runDailyReminders(): Promise<void> {
     const owners = this.auth.personalScopes();
-    if (owners.length === 0 || this.isStopping() || !this.auth.isConnected()) return [];
+    if (owners.length === 0 || this.isStopping() || !this.auth.isConnected()) return;
 
     const now = this.clock.now();
     const local = this.localClock.parts(now);
-    if (!isWeekday(local.weekday) || local.hour < 9) return [];
+    if (!isWeekday(local.weekday) || local.hour < 9) return;
 
-    const sentChats: string[] = [];
     for (const owner of owners) {
       if (this.isStopping() || !this.auth.isConnected()) break;
       const kvKey = `task_reminder_date:${owner}`;
@@ -333,10 +311,7 @@ export class PersonalService {
         count: open.length,
         waId: sent.waId,
       });
-      sentChats.push(targetChatId);
     }
-
-    return sentChats;
   }
 
   private async runDueSchedulesAndCompact(): Promise<void> {
@@ -350,7 +325,7 @@ export class PersonalService {
         const access = await this.auth.checkScheduleTarget(item.owner, item.targetChatId);
         if (access === 'defer') return 'defer' as const;
         if (access === 'revoked') {
-          this.store.deleteSchedule(item.owner, item.id);
+          this.store.deleteSchedules(item.owner, [item.id]);
           this.log.info('schedule.discarded', {
             owner: item.owner,
             targetChatId: item.targetChatId,
@@ -361,7 +336,7 @@ export class PersonalService {
         }
         const sent = await this.sendAndStore(item.targetChatId, item.text, async () => this.auth.isConnected());
         if (sent.status !== 'sent') return 'defer' as const;
-        this.store.deleteSchedule(item.owner, item.id);
+        this.store.deleteSchedules(item.owner, [item.id]);
         this.log.info('schedule.sent', {
           owner: item.owner,
           targetChatId: item.targetChatId,

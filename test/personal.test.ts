@@ -74,7 +74,7 @@ describe('Personal tasks & scheduled messages (Admin & ICE DMs)', () => {
     assert.equal((await engine.onMessage(makeDmMsg(AUTH_JID, { messageId: 'ok1', text: '/ok 1 2 9', timestamp: clock.now() + 3000 }))).status, 'task_replied');
     assert.match(wa.sent.at(-1)!.text, /#1, #2.*#9/);
     assert.equal((await engine.onMessage(makeDmMsg(AUTH_JID, { messageId: 't3', text: '/t Nova tarefa', timestamp: clock.now() + 4000 }))).status, 'task_replied');
-    assert.equal(engine.personal.listOpenTasks(ADMIN_MEMORY_SCOPE)[0]?.id, 1);
+    assert.equal(store.listOpenTasks(ADMIN_MEMORY_SCOPE)[0]?.id, 1);
 
     // Schedules /s & /sx isolation + numbering reset
     store.ensureChat(ICE_JID, 'direct', 'ICE');
@@ -104,7 +104,7 @@ describe('Personal tasks & scheduled messages (Admin & ICE DMs)', () => {
     // Mon 09:05 SP -> compacts #2 -> #1 and sends once to most recent task DM (ADMIN_TWO_JID).
     clock.set('2026-12-14T12:05:00Z');
     await engine.runMaintenance();
-    assert.equal(engine.personal.listOpenTasks(ADMIN_MEMORY_SCOPE)[0]?.id, 1);
+    assert.equal(store.listOpenTasks(ADMIN_MEMORY_SCOPE)[0]?.id, 1);
     const reminder = wa.sent.at(-1)!;
     assert.equal(reminder.chatId, ADMIN_TWO_JID);
     assert.match(reminder.text, /#1 Segredo Beta/);
@@ -132,7 +132,7 @@ describe('Personal tasks & scheduled messages (Admin & ICE DMs)', () => {
       usage: { inputTokens: 100, outputTokens: 30 },
     });
     await engine.onMessage(makeDmMsg(AUTH_JID, { text: 'Manda lá', timestamp: clock.now() }));
-    assert.equal(engine.personal.listPendingSchedules(ADMIN_MEMORY_SCOPE).length, 0);
+    assert.equal(store.listPendingSchedules(ADMIN_MEMORY_SCOPE).length, 0);
 
     llm.onRespond = async () => ({
       text: 'Combinado.',
@@ -141,7 +141,7 @@ describe('Personal tasks & scheduled messages (Admin & ICE DMs)', () => {
       usage: { inputTokens: 100, outputTokens: 30 },
     });
     await engine.onMessage(makeDmMsg(AUTH_JID, { text: 'Avise Operações na segunda', timestamp: clock.now() + 1000 }));
-    const created = engine.personal.listPendingSchedules(ADMIN_MEMORY_SCOPE);
+    const created = store.listPendingSchedules(ADMIN_MEMORY_SCOPE);
     assert.equal(created.length, 1);
     assert.match(wa.sent.at(-1)!.text, /#1.*2026-12-21 09:00.*\/sx 1/);
 
@@ -149,7 +149,7 @@ describe('Personal tasks & scheduled messages (Admin & ICE DMs)', () => {
     wa.sendError = new Error('network_fail');
     const failed = await engine.onMessage(makeDmMsg(AUTH_JID, { text: 'Outro aviso', timestamp: clock.now() + 2000 }));
     assert.equal(failed.status, 'failed');
-    assert.equal(engine.personal.listPendingSchedules(ADMIN_MEMORY_SCOPE).length, 1);
+    assert.equal(store.listPendingSchedules(ADMIN_MEMORY_SCOPE).length, 1);
     wa.sendError = null;
 
     // 3. Create #2 (to stay pending for Monday compaction) & #3 (revoked group), then advance to Mon 09:05 SP.
@@ -163,14 +163,14 @@ describe('Personal tasks & scheduled messages (Admin & ICE DMs)', () => {
     wa.groups.set(groupId, null);
     store.invalidateActiveGroups(groupId);
     await engine.runMaintenance();
-    assert.equal(engine.personal.listPendingSchedules(ADMIN_MEMORY_SCOPE).some((s) => s.id === 1), true);
-    assert.equal(engine.personal.listPendingSchedules(ADMIN_MEMORY_SCOPE).some((s) => s.targetChatId === 'revoked@g.us'), false);
+    assert.equal(store.listPendingSchedules(ADMIN_MEMORY_SCOPE).some((s) => s.id === 1), true);
+    assert.equal(store.listPendingSchedules(ADMIN_MEMORY_SCOPE).some((s) => s.targetChatId === 'revoked@g.us'), false);
 
     wa.groups.set(groupId, [{ jid: BOT_JID }, { jid: AUTH_JID }, { jid: ICE_JID }]);
     await engine.runMaintenance();
     assert.equal(wa.sent.at(-1)?.chatId, groupId);
     assert.equal(wa.sent.at(-1)?.text, 'Segredo Agendado Operacoes');
-    assert.deepEqual(engine.personal.listPendingSchedules(ADMIN_MEMORY_SCOPE).map((s) => s.id), [1]);
+    assert.deepEqual(store.listPendingSchedules(ADMIN_MEMORY_SCOPE).map((s) => s.id), [1]);
     assert.equal(sink.lines.join('\n').includes('Segredo Agendado Operacoes'), false);
   });
 });

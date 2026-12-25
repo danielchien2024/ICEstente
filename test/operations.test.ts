@@ -82,11 +82,16 @@ it('exports normal state and --fresh even from an incompatible conversation sche
   normalDb.close();
   await assert.rejects(exportState(dir, normalDest, false), /EEXIST/);
 
-  // Simulate an incompatible conversation schema on source: normal export rejects, --fresh succeeds and creates clean v1 DB.
+  // Simulate schema drift on v1 (extra index/column) and incompatible version: normal export rejects, --fresh succeeds and creates clean v1 DB.
   const oldSrc = new DatabaseSync(path.join(dir, 'icestente.db'));
-  oldSrc.exec('PRAGMA user_version = 99');
+  oldSrc.exec('CREATE INDEX idx_stale ON reactions (chat_id, ts)');
   oldSrc.close();
   await assert.rejects(exportState(dir, path.join(dir, 'normal2'), false), /Invalid conversation database/);
+
+  const oldVer = new DatabaseSync(path.join(dir, 'icestente.db'));
+  oldVer.exec('PRAGMA user_version = 99');
+  oldVer.close();
+  await assert.rejects(exportState(dir, path.join(dir, 'normal3'), false), /Invalid conversation database/);
 
   const freshDest = path.join(dir, 'fresh');
   assert.deepEqual(await exportState(dir, freshDest, true), original);

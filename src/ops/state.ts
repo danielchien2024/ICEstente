@@ -12,6 +12,12 @@ function inspect<T>(file: string, read: (db: DatabaseSync) => T): T {
   try { return read(db); } finally { db.close(); }
 }
 
+function conversationSchema(db: DatabaseSync): string {
+  return JSON.stringify(
+    db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name").all(),
+  );
+}
+
 /** Read-only verification for transfer, restore and scheduled snapshots. Never log keys or message content. */
 export function verifyState(dir: string, opts: { includeConversations?: boolean } = {}) {
   const targets = opts.includeConversations === false ? (['wa-session.db', 'budget.db'] as const) : files;
@@ -19,17 +25,18 @@ export function verifyState(dir: string, opts: { includeConversations?: boolean 
     inspect(path.join(dir, name), (db) => {
       if (db.prepare('PRAGMA quick_check').get()?.quick_check !== 'ok') throw new Error('SQLite check failed: ' + name);
       if (name === 'icestente.db') {
-        if (
-          db.prepare('PRAGMA user_version').get()?.user_version !== SCHEMA_VERSION ||
-          db.prepare('PRAGMA foreign_key_check').get()
-        ) {
-          throw new Error('Invalid conversation database');
+        const expected = openDatabase(':memory:');
+        try {
+          if (
+            db.prepare('PRAGMA user_version').get()?.user_version !== SCHEMA_VERSION ||
+            db.prepare('PRAGMA foreign_key_check').get() ||
+            conversationSchema(db) !== conversationSchema(expected)
+          ) {
+            throw new Error('Invalid conversation database');
+          }
+        } finally {
+          expected.close();
         }
-        db.prepare('SELECT cursor, wanted, notes FROM memories LIMIT 0').get();
-        db.prepare('SELECT owner, id FROM tasks LIMIT 0').get();
-        db.prepare('SELECT owner, id, send_at FROM scheduled_messages LIMIT 0').get();
-        db.prepare('SELECT message_id, emoji FROM reactions LIMIT 0').get();
-        db.prepare('SELECT media_status, media_text FROM messages LIMIT 0').get();
       } else if (name === 'wa-session.db') {
         const row = db.prepare("SELECT json_extract(value, '$.me.id') AS id FROM creds WHERE key='__creds__'").get();
         if (!row?.id || !db.prepare('SELECT 1 FROM signal_keys LIMIT 1').get()) throw new Error('Missing paired session');

@@ -297,11 +297,6 @@ export class Store {
     this.run('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value', key, value);
   }
 
-  /** Sets the key only if absent. Returns true when this call created it. */
-  setKvOnce(key: string, value: string): boolean {
-    return this.run('INSERT OR IGNORE INTO kv (key, value) VALUES (?, ?)', key, value).changes === 1;
-  }
-
   // ---------------------------------------------------------------- chats
   getChat(id: string): ChatRow | null {
     const r = this.get('SELECT * FROM chats WHERE id = ?', id);
@@ -900,10 +895,6 @@ export class Store {
   deleteSchedules(owner: string, ids: readonly number[]): { deleted: number[]; missing: number[] } {
     const { removed, missing } = this.deleteOwnerItems('scheduled_messages', owner, ids);
     return { deleted: removed, missing };
-  }
-
-  deleteSchedule(owner: string, id: number): boolean {
-    return this.run('DELETE FROM scheduled_messages WHERE owner = ? AND id = ?', owner, id).changes === 1;
   }
 
   compactSchedules(owner: string): StoredSchedule[] {

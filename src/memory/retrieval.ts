@@ -36,14 +36,13 @@ export function toIndexText(text: string): string {
   return text.replace(HAN_CHAR_G, ' $1 ').replace(/\s+/g, ' ').trim();
 }
 
-/** Extracts candidate search terms (short Han runs, bigrams of long Han runs without stop pairs, and meaningful Latin words). */
+/** Extracts candidate search terms (single non-stop Han char, bigrams for 2+ Han runs without stop pairs, and meaningful Latin words). */
 export function extractTerms(text: string): string[] {
   const terms = new Set<string>();
   for (const run of text.match(HAN_RUN_G) ?? []) {
     const chars = [...run];
-    if (chars.length <= 4) {
-      if (chars.length === 1 && ZH_STOPCHARS.has(run)) continue;
-      terms.add(run);
+    if (chars.length === 1) {
+      if (!ZH_STOPCHARS.has(run)) terms.add(run);
     } else {
       for (let i = 0; i < chars.length - 1; i++) {
         const a = chars[i]!;
@@ -290,10 +289,11 @@ export function retrieveContext(store: Store, cfg: Config['retrieval'], input: R
   const markRelevance = (scope: string, notes: readonly StoredNote[]) =>
     notes.map((note) => ({ scope, note, relevant: matchesTopic(note.text, terms) }));
   const notes = markRelevance(chatId, input.notes ?? []);
+  const searchGroupIds = ice ? (ice.named.length > 0 ? ice.named : [...ice.groups.keys()]) : [];
   const query = history ? buildFtsQuery(terms) : null;
-  const hits = query && ice?.groups.size
-    ? store.search([...ice.groups.keys()], query, SEARCH_LIMIT, {
-        audience: ice.id, terms, since: triggerMessage.timestamp - 86_400_000,
+  const hits = query && searchGroupIds.length
+    ? store.search(searchGroupIds, query, SEARCH_LIMIT, {
+        audience: ice!.id, terms, since: triggerMessage.timestamp - 86_400_000,
       })
     : [];
   const related = new Set(hits.map((m) => m.chatId));
@@ -302,7 +302,7 @@ export function retrieveContext(store: Store, cfg: Config['retrieval'], input: R
       const origin = store.getMessage(id)?.chatId;
       if (origin && ice.groups.has(origin)) related.add(origin);
     }
-    for (const scope of ice.groups.keys()) {
+    for (const scope of searchGroupIds) {
       const visible = store.memory(scope)?.notes.filter((note) => note.audience === ice.id) ?? [];
       const candidates = markRelevance(scope, visible);
       if (ice.named.includes(scope) || candidates.some((n) => n.relevant)) related.add(scope);

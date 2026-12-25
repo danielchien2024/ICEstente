@@ -39,10 +39,7 @@ const PERMANENT_DOWNLOAD_RE = /\b(403|404|410)\b|gone|expired|not found|empty me
 interface MediaAttemptResult {
   message: StoredMessage | null;
   status: 'done' | 'skipped' | 'deferred_budget' | 'unauthorized' | 'failed' | 'unavailable';
-  reason?: string;
   maxMb?: number;
-  reused?: boolean;
-  transient?: boolean;
   budgetReason?: BudgetDenyReason;
   stopQueue?: boolean;
 }
@@ -51,7 +48,6 @@ interface TargetMediaSummary {
   targets: StoredMessage[];
   extractedIds: number[];
   tooLargeMaxMb: number | null;
-  unsupportedCount: number;
   failedCount: number;
   unauthorized: boolean;
   budgetDenied?: BudgetDenyReason;
@@ -253,7 +249,7 @@ export class MediaService {
       this.onAudioCompleted(msg);
       if (!msg.isForwarded && cached.lang !== 'und') this.store.bumpLang(msg.senderId, msg.senderName, cached.lang);
       this.log.info('transcribe.reused_hash', { messageId: msg.id, chatId: msg.chatId, lang: cached.lang });
-      return { message: this.store.getMessage(msg.id), status: 'done', reused: true };
+      return { message: this.store.getMessage(msg.id), status: 'done' };
     }
 
     const pending = this.transcribeAudioBytes(msg, payload, sha256, passive, work);
@@ -345,26 +341,25 @@ export class MediaService {
 
     const current = this.store.getMessage(messageId);
     if (!current || !isMediaAttachmentKind(current.kind)) {
-      return { message: current, status: 'unavailable', reason: 'not_media' };
+      return { message: current, status: 'unavailable' };
     }
     if (current.mediaStatus === 'done' && current.mediaText) {
-      return { message: current, status: 'done', reused: true };
+      return { message: current, status: 'done' };
     }
     if (current.mediaStatus === 'skipped') {
       const check = classifyMediaAttachment(current.kind, current.mediaMime, current.mediaName, current.mediaBytes);
       return {
         message: current,
         status: 'skipped',
-        reason: check.supported ? 'unsupported_format' : check.reason,
-        ...(check.supported ? {} : check.maxMb ? { maxMb: check.maxMb } : {}),
+        ...(!check.supported && check.reason === 'too_large' && check.maxMb ? { maxMb: check.maxMb } : {}),
       };
     }
 
     const claimed = this.store.claimAttachment(messageId);
     if (!claimed) {
       const fresh = this.store.getMessage(messageId);
-      if (fresh?.mediaStatus === 'done' && fresh.mediaText) return { message: fresh, status: 'done', reused: true };
-      return { message: fresh, status: 'unavailable', reason: 'no_media_ref' };
+      if (fresh?.mediaStatus === 'done' && fresh.mediaText) return { message: fresh, status: 'done' };
+      return { message: fresh, status: 'unavailable' };
     }
 
     const p = this.withAttachmentSlot(() => this.runClaimedAttachment(claimed, work, authorized)).finally(() => {
@@ -383,7 +378,6 @@ export class MediaService {
     const updated = [...targets];
     const extractedIds: number[] = [];
     let tooLargeMaxMb: number | null = null;
-    let unsupportedCount = 0;
     let failedCount = 0;
 
     for (let i = 0; i < updated.length; i++) {
@@ -394,30 +388,21 @@ export class MediaService {
       const res = await this.ensureExtracted(item.id, work, () => authorizedFor(item));
       if (res.message) updated[i] = res.message;
       if (res.status === 'unauthorized') {
-        return { targets: updated, extractedIds, tooLargeMaxMb, unsupportedCount, failedCount, unauthorized: true };
+        return { targets: updated, extractedIds, tooLargeMaxMb, failedCount, unauthorized: true };
       }
       if (res.status === 'deferred_budget' && res.budgetReason) {
-        return {
-          targets: updated,
-          extractedIds,
-          tooLargeMaxMb,
-          unsupportedCount,
-          failedCount,
-          unauthorized: false,
-          budgetDenied: res.budgetReason,
-        };
+        return { targets: updated, extractedIds, tooLargeMaxMb, failedCount, unauthorized: false, budgetDenied: res.budgetReason };
       }
       if (res.status === 'done') {
         extractedIds.push(item.id);
       } else if (res.status === 'skipped') {
-        if (res.reason === 'too_large') tooLargeMaxMb = res.maxMb ?? 12;
-        else unsupportedCount++;
+        if (res.maxMb !== undefined) tooLargeMaxMb = res.maxMb;
       } else {
         failedCount++;
       }
     }
 
-    return { targets: updated, extractedIds, tooLargeMaxMb, unsupportedCount, failedCount, unauthorized: false };
+    return { targets: updated, extractedIds, tooLargeMaxMb, failedCount, unauthorized: false };
   }
 
   /**
@@ -622,7 +607,7 @@ export class MediaService {
           bytes: err.receivedBytes,
           maxBytes: err.maxBytes,
         });
-        return { message: this.store.getMessage(msg.id), status: 'skipped', reason: 'too_large', maxMb };
+        return { message: this.store.getMessage(msg.id), status: 'skipped', maxMb };
       }
       const permanent = isPermanentDownloadError(err);
       const updated = this.store.failAttachment(msg.id, permanent);
@@ -637,7 +622,7 @@ export class MediaService {
         reason: 'download_error',
         error: err,
       });
-      return { message: updated, status: 'failed', reason: 'download_error', transient: !permanent };
+      return { message: updated, status: 'failed' };
     }
 
     if (!(await authorized())) {
@@ -656,14 +641,14 @@ export class MediaService {
         transient: false,
         reason: 'invalid_media_ref',
       });
-      return { message: updated, status: 'unavailable', reason: 'invalid_media_ref', transient: false };
+      return { message: updated, status: 'unavailable' };
     }
 
     const bytes = payload.bytes;
     const spec = resolveMediaSpec(msg.kind, msg.mediaMime ?? payload.mimeType, msg.mediaName);
     if (!spec) {
       this.store.skipMedia(msg.id, bytes.byteLength);
-      return { message: this.store.getMessage(msg.id), status: 'skipped', reason: 'unsupported_format' };
+      return { message: this.store.getMessage(msg.id), status: 'skipped' };
     }
     if (bytes.byteLength > spec.maxBytes) {
       this.store.skipMedia(msg.id, bytes.byteLength);
@@ -675,7 +660,7 @@ export class MediaService {
         bytes: bytes.byteLength,
         maxBytes: spec.maxBytes,
       });
-      return { message: this.store.getMessage(msg.id), status: 'skipped', reason: 'too_large', maxMb: spec.maxMb };
+      return { message: this.store.getMessage(msg.id), status: 'skipped', maxMb: spec.maxMb };
     }
 
     const sha256 = createHash('sha256').update(bytes).digest('hex');
@@ -690,7 +675,7 @@ export class MediaService {
         bytes: bytes.byteLength,
         latencyMs: this.clock.now() - startedAt,
       });
-      return { message: this.store.getMessage(msg.id), status: 'done', reused: true };
+      return { message: this.store.getMessage(msg.id), status: 'done' };
     }
 
     return this.extractAttachmentPayload(msg, bytes, spec, sha256, work, authorized, startedAt);
@@ -723,7 +708,7 @@ export class MediaService {
           transient: false,
           reason: 'corrupted_text',
         });
-        return { message: updated, status: 'failed', reason: 'corrupted_text', transient: false };
+        return { message: updated, status: 'failed' };
       }
       if (!decoded.text) {
         this.store.completeAttachment(
@@ -816,7 +801,7 @@ export class MediaService {
     if (step.kind === 'config_error') {
       this.store.releaseMedia(msg.id, 'none');
       this.log.error('media.budget_config_error', { messageId: msg.id, reason: step.reason });
-      return { message: this.store.getMessage(msg.id), status: 'failed', reason: step.reason, transient: true };
+      return { message: this.store.getMessage(msg.id), status: 'failed' };
     }
 
     const permanent = !step.retryable;
@@ -833,6 +818,6 @@ export class MediaService {
       reason: 'llm_error',
       error: step.error,
     });
-    return { message: updated, status: 'failed', reason: 'llm_error', transient: !permanent };
+    return { message: updated, status: 'failed' };
   }
 }
