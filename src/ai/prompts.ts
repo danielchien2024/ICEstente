@@ -112,7 +112,7 @@ const SCHEDULE_SCHEMA = {
     },
     sendAt: {
       type: ['string', 'null'],
-      description: 'Explicit future local date/time "YYYY-MM-DD HH:mm" in the configured time zone, or null when no exact time was specified (applies default Mon-Fri 09:00-16:00 window).',
+      description: 'Explicit future local date/time "YYYY-MM-DD HH:mm" in the configured time zone (including later today when specified), or null when no exact time was specified (schedules for 09:00 of the next Mon-Fri business opening).',
     },
   },
   required: ['targetChatId', 'text', 'sendAt'],
@@ -173,7 +173,7 @@ export function buildRespondSystemPrompt(botName = 'ICEstente', caps: RespondCap
     rules.push(
       '\n- Se o usuário NÃO pediu para agendar o envio futuro de uma mensagem/lembrete, defina "schedule": null.',
       '\n- Se pediu para agendar um envio futuro, preencha "schedule" usando um "targetChatId" listado EXATAMENTE em <SCHEDULE_TARGETS> (o próprio DM ou um grupo elegível inequívoco). Se o destino pedido não estiver na lista ou o nome do grupo for ambíguo, defina "schedule": null e peça confirmação em "reply".',
-      '\n- Em "schedule.text", escreva a mensagem exata pronta para enviar ao destino. Em "schedule.sendAt", use "YYYY-MM-DD HH:mm" no fuso de current_local_time quando houver data/hora futura explícita (ou "09:00" do próximo dia útil se pedir explicitamente próximo dia útil), ou null quando não houver horário exato / pedir horário comercial (janela padrão seg–sex 09:00–16:00, indo para 09:00 do próximo dia útil fora da janela).',
+      '\n- Em "schedule.text", escreva a mensagem exata pronta para enviar ao destino. Em "schedule.sendAt", use "YYYY-MM-DD HH:mm" no fuso de current_local_time sempre que houver data/hora futura explícita (inclusive mais tarde no mesmo dia), ou null quando nenhum horário exato for informado (o sistema agenda para as 09:00 da próxima abertura útil seg–sex: 09:00 de hoje em dia útil antes das 09:00, ou 09:00 do próximo dia útil caso contrário).',
       '\n- Quando preencher "schedule", mantenha "reply" breve (1 frase curta), pois o sistema anexará automaticamente #ID, destino, data/hora local, /sx e o texto agendado.',
     );
   }

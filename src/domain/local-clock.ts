@@ -88,11 +88,9 @@ export function isWeekday(weekday: string): boolean {
   return weekday !== 'Sat' && weekday !== 'Sun';
 }
 
-/** Snaps a local timestamp into Mon–Fri 09:00–16:00 (or 09:00 of the next weekday when outside). */
-export function snapToBusinessWindow(ms: number, clock: LocalClock): number {
+/** Returns 09:00 of the next Mon–Fri business opening (today 09:00 if weekday before 09:00; else next weekday 09:00). */
+export function nextBusinessOpening(ms: number, clock: LocalClock): number {
   const p = clock.parts(ms);
-  const inWindow = isWeekday(p.weekday) && p.hour >= 9 && (p.hour < 16 || (p.hour === 16 && p.minute === 0));
-  if (inWindow) return ms;
   if (isWeekday(p.weekday) && p.hour < 9) {
     return clock.toUtcMs(p.year, p.month, p.day, 9, 0)!;
   }

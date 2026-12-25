@@ -1070,17 +1070,18 @@ export class SinoBridgeEngine {
     if (resolved.warning) {
       this.log.warn(resolved.warning.event, { requestId, chatId: msg.chatId, detail: resolved.warning.detail });
     }
+    let registeredSchedule: { owner: string; id: number; targetChatId: string; text: string; sendAt: number; createdAt: number } | null = null;
     if (scheduleTargets && finalOut.scheduledMessage && !finalOut.truncated && memoryScope) {
-      const confirmation = await this.schedules.tryRegisterFromModel({
+      const reg = await this.schedules.tryRegisterFromModel({
         owner: memoryScope,
         chatId: msg.chatId,
         spec: finalOut.scheduledMessage,
         eligibleTargets: scheduleTargets,
         lang: responseLang,
-        canSendReply: evidenceAuthorized,
       });
-      if (confirmation) {
-        resolved.text = resolved.text ? `${resolved.text}\n\n${confirmation}` : confirmation;
+      if (reg) {
+        registeredSchedule = reg.schedule;
+        resolved.text = resolved.text ? `${resolved.text}\n\n${reg.confirmation}` : reg.confirmation;
       }
     }
 
@@ -1100,15 +1101,24 @@ export class SinoBridgeEngine {
           : { mode: 'seen', ownOnly: privatePersonal }
         : undefined;
 
-    const outcome = await this.finishWithReply({
-      ...reply, evidenceAuthorized, memoryAction,
-      text: resolved.text,
-      document: resolved.document,
-      reason: resolved.reason,
-      sources: ctx.sourceIds,
-      model,
-      costMicros: work.costMicros,
-    });
+    let outcome: MessageOutcome;
+    try {
+      outcome = await this.finishWithReply({
+        ...reply, evidenceAuthorized, memoryAction,
+        text: resolved.text,
+        document: resolved.document,
+        reason: resolved.reason,
+        sources: ctx.sourceIds,
+        model,
+        costMicros: work.costMicros,
+      });
+    } catch (err) {
+      if (registeredSchedule) this.schedules.rollback(registeredSchedule);
+      throw err;
+    }
+    if (outcome.status !== 'replied' && registeredSchedule) {
+      this.schedules.rollback(registeredSchedule);
+    }
     if (outcome.status === 'replied') {
       this.log.info('request.replied', {
         requestId,

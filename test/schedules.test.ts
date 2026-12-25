@@ -95,10 +95,12 @@ describe('Fatia 4 — Scheduled messages (Admin & ICE DMs)', () => {
     assert.equal(resolveScheduleSendAt('2026-02-31 10:00', fri1700, sp), null);
     assert.equal(resolveScheduleSendAt('amanhã', fri1700, sp), null);
 
-    // Default Mon–Fri 09:00–16:00 window (snaps outside to 09:00 next weekday; keeps inside window).
+    // Default when sendAt is null: always 09:00 of the next Mon–Fri opening (today 09:00 if weekday < 09:00; else next weekday 09:00, never now+1m).
     assert.equal(sp.formatDateTime(resolveScheduleSendAt(null, fri1700, sp)!), '2026-12-28 09:00');
     assert.equal(sp.formatDateTime(resolveScheduleSendAt(null, mon0730, sp)!), '2026-12-28 09:00');
-    assert.equal(sp.formatDateTime(resolveScheduleSendAt(null, mon1100, sp)!), '2026-12-28 11:01');
+    assert.equal(sp.formatDateTime(resolveScheduleSendAt(null, mon1100, sp)!), '2026-12-29 09:00');
+    assert.equal(sp.formatDateTime(resolveScheduleSendAt(null, Date.parse('2026-12-28T12:00:00Z'), sp)!), '2026-12-29 09:00'); // Mon 09:00 -> Tue 09:00
+    assert.equal(sp.formatDateTime(resolveScheduleSendAt('2026-12-28 15:00', mon1100, sp)!), '2026-12-28 15:00'); // explicit later today honored
 
     // Modular schema composition in GeminiLlmAdapter: checkMemory + allowSchedule (+ allowFile).
     const seenConfigs: Array<Record<string, unknown>> = [];
@@ -212,6 +214,36 @@ describe('Fatia 4 — Scheduled messages (Admin & ICE DMs)', () => {
     assert.equal(rIneligible.status, 'replied');
     assert.equal(engine.schedules.listPending('admin').length, 1);
 
+    // 3b. Atomicity: if DM confirmation fails to send OR is denied by auth loss, the schedule is rolled back (never left pending).
+    llm.onRespond = async () => ({
+      text: 'Agendado.',
+      shouldConsolidate: false,
+      scheduledMessage: { targetChatId: ADMIN1, text: 'Não deve persistir em falha', sendAt: '2026-12-29 10:00' },
+      usage: { inputTokens: 80, outputTokens: 20 },
+    });
+    wa.sendError = new Error('dm_confirm_send_failed');
+    const rSendFail = await engine.onMessage(dmMsg(ADMIN1, 'Agende no meu privado', clock.now() + 4200));
+    wa.sendError = null;
+    assert.equal(rSendFail.status, 'failed');
+    assert.equal(engine.schedules.listPending('admin').length, 1, 'failed DM confirmation must roll back created schedule');
+
+    // Denied DM confirmation (e.g., source group loses Admin ∩ ICE mid-flight while target is own DM) also rolls back!
+    llm.onRespond = async () => {
+      wa.groups.set(G_BOTH, [{ jid: ADMIN1 }]);
+      await engine.onParticipantsChanged(G_BOTH, { action: 'remove', participants: [{ jid: ICE }] });
+      return {
+        text: 'Agendado.',
+        shouldConsolidate: false,
+        scheduledMessage: { targetChatId: ADMIN1, text: 'Não deve persistir negado', sendAt: '2026-12-29 11:00' },
+        usage: { inputTokens: 80, outputTokens: 20 },
+      };
+    };
+    const rAuthLost = await engine.onMessage(dmMsg(ADMIN1, 'No grupo Porto falaram oi, me lembre no privado depois', clock.now() + 4400));
+    wa.groups.set(G_BOTH, [{ jid: ADMIN1 }, { jid: ICE }]);
+    await engine.onParticipantsChanged(G_BOTH, { action: 'add', participants: [{ jid: ICE }] });
+    assert.equal(rAuthLost.status, 'denied');
+    assert.equal(engine.schedules.listPending('admin').length, 1, 'denied DM confirmation must roll back created schedule');
+
     // 4. Groups, forwarded DM messages, and other authorized DMs never receive scheduleTargets.
     llm.onRespond = async (input) => {
       assert.equal(input.scheduleTargets, undefined);
@@ -283,15 +315,14 @@ describe('Fatia 4 — Scheduled messages (Admin & ICE DMs)', () => {
     // Cancel remaining #2 -> list empty -> next created restarts at #1 (and verify #ID numbering).
     await engine.onMessage(dmMsg(ADMIN2, '/sx 2', clock.now() + 3000));
     assert.deepEqual(engine.schedules.listPending('admin'), []);
-    const conf = await engine.schedules.tryRegisterFromModel({
+    const reg = await engine.schedules.tryRegisterFromModel({
       owner: 'admin',
       chatId: ADMIN1,
       spec: { targetChatId: ADMIN1, text: 'Recomeçou em #1', sendAt: '2026-12-28 09:00' },
       eligibleTargets: [{ chatId: ADMIN1, type: 'direct', name: 'Daniel' }],
       lang: 'pt',
-      canSendReply: async () => true,
     });
-    assert.ok(conf?.includes('#1'));
+    assert.ok(reg?.confirmation.includes('#1'));
     assert.deepEqual(engine.schedules.listPending('admin').map((s) => s.id), [1]);
     await engine.onMessage(dmMsg(ADMIN1, '/sx 1', clock.now() + 3200));
 

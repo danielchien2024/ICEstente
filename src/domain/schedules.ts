@@ -1,4 +1,4 @@
-import { snapToBusinessWindow, type LocalClock } from './local-clock.ts';
+import { isWeekday, nextBusinessOpening, type LocalClock } from './local-clock.ts';
 import type { ChatType, Lang } from './types.ts';
 
 export type ScheduleCommand =
@@ -63,15 +63,12 @@ export function parseScheduleSpec(raw: unknown): ScheduleSpec | null {
 /**
  * Resolves a schedule timestamp in the configured local time zone:
  * - Explicit `"YYYY-MM-DD HH:mm"` (or ISO `T`): uses exact local time if strictly in the future.
- * - Explicit `"YYYY-MM-DD"` (date only): defaults to `09:00` snapped to business window if strictly future.
- * - `null`: applies default Mon–Fri `09:00`–`16:00` window (`09:00` next weekday when outside).
+ * - Explicit `"YYYY-MM-DD"` (date only): defaults to `09:00` (advancing weekend dates to Monday `09:00`) if strictly future.
+ * - `null`: always schedules for `09:00` of the next Mon–Fri business opening (today `09:00` if weekday before `09:00`, else next weekday `09:00`).
  * - Invalid or past values return `null`.
  */
 export function resolveScheduleSendAt(rawSendAt: string | null, nowMs: number, clock: LocalClock): number | null {
-  if (rawSendAt === null) {
-    const nextMin = (Math.floor(nowMs / 60_000) + 1) * 60_000;
-    return snapToBusinessWindow(nextMin, clock);
-  }
+  if (rawSendAt === null) return nextBusinessOpening(nowMs, clock);
 
   const dtMatch = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::\d{2})?$/.exec(rawSendAt);
   if (dtMatch) {
@@ -89,8 +86,8 @@ export function resolveScheduleSendAt(rawSendAt: string | null, nowMs: number, c
   if (dateMatch) {
     const utc = clock.toUtcMs(Number(dateMatch[1]), Number(dateMatch[2]), Number(dateMatch[3]), 9, 0);
     if (utc === null) return null;
-    const snapped = snapToBusinessWindow(utc, clock);
-    return snapped > nowMs ? snapped : null;
+    const resolved = isWeekday(clock.parts(utc).weekday) ? utc : nextBusinessOpening(utc, clock);
+    return resolved > nowMs ? resolved : null;
   }
 
   return null;

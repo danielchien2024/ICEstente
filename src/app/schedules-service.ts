@@ -116,15 +116,14 @@ export class ScheduleService {
     );
   }
 
-  /** Validates and stores a schedule produced by the main respond turn, returning its deterministic confirmation text. */
+  /** Validates and stores a schedule produced by the main respond turn, returning the row and confirmation text. */
   async tryRegisterFromModel(input: {
     owner: string;
     chatId: string;
     spec: ScheduleSpec;
     eligibleTargets: readonly ScheduleTarget[];
     lang: Lang;
-    canSendReply: () => Promise<boolean>;
-  }): Promise<string | null> {
+  }): Promise<{ schedule: StoredSchedule; confirmation: string } | null> {
     const target = input.eligibleTargets.find((t) => t.chatId === input.spec.targetChatId);
     if (!target) {
       this.log.warn('schedule.ignored', { owner: input.owner, chatId: input.chatId, reason: 'ineligible_target' });
@@ -138,7 +137,7 @@ export class ScheduleService {
       return null;
     }
 
-    if ((await this.checkTargetAccess(input.owner, target.chatId)) !== 'authorized' || !(await input.canSendReply())) {
+    if ((await this.checkTargetAccess(input.owner, target.chatId)) !== 'authorized') {
       this.log.warn('schedule.ignored', { owner: input.owner, chatId: input.chatId, reason: 'unauthorized' });
       return null;
     }
@@ -154,7 +153,18 @@ export class ScheduleService {
       sendAt: created.sendAt,
       scheduleText: created.text,
     });
-    return formatScheduleConfirmation(created, targetLabel, formattedWhen, input.lang);
+    return { schedule: created, confirmation: formatScheduleConfirmation(created, targetLabel, formattedWhen, input.lang) };
+  }
+
+  /** Removes a just-created schedule when its DM confirmation fails to send or is denied. */
+  rollback(schedule: StoredSchedule): void {
+    if (this.schedules.deleteOne(schedule.owner, schedule.id)) {
+      this.log.warn('schedule.rolled_back', {
+        owner: schedule.owner,
+        targetChatId: schedule.targetChatId,
+        scheduleId: schedule.id,
+      });
+    }
   }
 
   /** Dispatches due pending schedules (0 tokens) and runs once-per-Monday >= 09:00 compaction afterward. */
