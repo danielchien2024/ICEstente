@@ -7,6 +7,7 @@ const CONTENT_KEYS = new Set([
   'text', 'transcript', 'instruction', 'reply', 'quotedText',
   'extract', 'mediaExtract', 'fileName', 'mediaName', 'caption', 'summary',
   'taskText', 'task', 'tasks',
+  'scheduleText', 'scheduledText', 'schedule', 'schedules',
 ]);
 
 interface LoggerOptions {

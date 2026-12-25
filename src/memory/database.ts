@@ -41,6 +41,19 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 `;
 
+const SCHEDULES_DDL = `
+CREATE TABLE IF NOT EXISTS scheduled_messages (
+  owner TEXT NOT NULL,
+  id INTEGER NOT NULL,
+  target_chat_id TEXT NOT NULL REFERENCES chats(id),
+  text TEXT NOT NULL,
+  send_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (owner, id)
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_messages_send_at ON scheduled_messages (send_at);
+`;
+
 function ensureAdditiveSchema(db: Db): void {
   const existingMsgCols = new Set(
     (db.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>).map((c) => c.name),
@@ -56,13 +69,17 @@ function ensureAdditiveSchema(db: Db): void {
   const hasTasks = Boolean(
     db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'tasks'").get(),
   );
+  const hasSchedules = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'scheduled_messages'").get(),
+  );
 
-  if (missingMsgCols.length === 0 && !missingAdminPresent && hasReactions && hasTasks) {
+  if (missingMsgCols.length === 0 && !missingAdminPresent && hasReactions && hasTasks && hasSchedules) {
     db.exec(
       "CREATE INDEX IF NOT EXISTS idx_messages_media_sha256 ON messages (media_sha256) WHERE media_sha256 IS NOT NULL AND media_status = 'done'",
     );
     db.exec('CREATE INDEX IF NOT EXISTS idx_reactions_chat_ts ON reactions (chat_id, ts)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_reactions_request ON reactions (request_id) WHERE request_id IS NOT NULL');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_scheduled_messages_send_at ON scheduled_messages (send_at)');
     return;
   }
   transaction(db, () => {
@@ -77,6 +94,7 @@ function ensureAdditiveSchema(db: Db): void {
     }
     db.exec(REACTIONS_DDL);
     db.exec(TASKS_DDL);
+    db.exec(SCHEDULES_DDL);
   });
 }
 

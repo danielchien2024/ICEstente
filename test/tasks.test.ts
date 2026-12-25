@@ -8,7 +8,8 @@ import { SinoBridgeEngine } from '../src/app/engine.ts';
 import type { RespondInput } from '../src/app/ports.ts';
 import { BudgetLedger } from '../src/budget/ledger.ts';
 import { GEMINI_MODEL } from '../src/budget/pricing.ts';
-import { createLocalClock, isCreatedBeforeLocalNine, isWeekday, parseTaskCommand } from '../src/domain/tasks.ts';
+import { createLocalClock, isWeekday } from '../src/domain/local-clock.ts';
+import { isCreatedBeforeLocalNine, parseTaskCommand } from '../src/domain/tasks.ts';
 import type { InboundMessage } from '../src/domain/types.ts';
 import { openDatabase } from '../src/memory/database.ts';
 import { Store } from '../src/memory/store.ts';
@@ -79,11 +80,11 @@ describe('Fatia 3 — User tasks (Admin & ICE DMs)', () => {
     }
 
     const spClock = createLocalClock('America/Sao_Paulo');
-    assert.equal(isWeekday(spClock(Date.parse('2026-12-28T01:30:00Z')).weekday), false); // Sun 22:30 SP
-    const monNine = spClock(Date.parse('2026-12-21T12:00:00Z')); // Mon 09:00 SP
+    assert.equal(isWeekday(spClock.parts(Date.parse('2026-12-28T01:30:00Z')).weekday), false); // Sun 22:30 SP
+    const monNine = spClock.parts(Date.parse('2026-12-21T12:00:00Z')); // Mon 09:00 SP
     assert.equal(isWeekday(monNine.weekday) && monNine.hour === 9, true);
-    assert.equal(isCreatedBeforeLocalNine(spClock(Date.parse('2026-12-21T11:59:00Z')), monNine.date), true);
-    assert.equal(isCreatedBeforeLocalNine(spClock(Date.parse('2026-12-21T12:00:00Z')), monNine.date), false);
+    assert.equal(isCreatedBeforeLocalNine(spClock.parts(Date.parse('2026-12-21T11:59:00Z')), monNine.date), true);
+    assert.equal(isCreatedBeforeLocalNine(spClock.parts(Date.parse('2026-12-21T12:00:00Z')), monNine.date), false);
 
     const basePrompt: RespondInput = {
       chatId: ADMIN1, chatType: 'direct', chatName: 'Daniel', intent: 'ask', instruction: 'o que tenho?',

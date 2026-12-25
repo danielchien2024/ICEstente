@@ -17,12 +17,13 @@ import {
 } from '../app/ports.ts';
 import type { TokenUsage } from '../budget/pricing.ts';
 import { parseGeneratedFileSpec } from '../domain/file-gen.ts';
+import { parseScheduleSpec } from '../domain/schedules.ts';
 import { detectLang, estimateTokens } from '../domain/text.ts';
 import type { DetectedLang } from '../domain/types.ts';
 import {
   buildExpandUserPrompt,
   buildExtractMediaUserPrompt,
-  buildRespondFileJsonSchema,
+  buildRespondJsonSchema,
   buildRespondSystemPrompt,
   buildRespondUserPrompt,
   buildSelectMediaUserPrompt,
@@ -30,7 +31,6 @@ import {
   EXPAND_QUERY_JSON_SCHEMA,
   EXPAND_QUERY_SYSTEM_PROMPT,
   EXTRACT_MEDIA_SYSTEM_PROMPT,
-  RESPOND_MEMORY_JSON_SCHEMA,
   SELECT_MEDIA_JSON_SCHEMA,
   SELECT_MEDIA_SYSTEM_PROMPT,
   TRANSCRIBE_JSON_SCHEMA,
@@ -177,16 +177,9 @@ export function toBufferView(bytes: Uint8Array): Buffer {
     : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 }
 
-const RESPOND_FILE_JSON_SCHEMA = buildRespondFileJsonSchema(false);
-const RESPOND_FILE_MEMORY_JSON_SCHEMA = buildRespondFileJsonSchema(true);
-
 export class GeminiLlmAdapter implements LlmPort {
   private readonly models: GeminiModelsClient;
   private readonly botName: string;
-  private readonly respondSystemPrompt: string;
-  private readonly respondMemorySystemPrompt: string;
-  private readonly respondFileSystemPrompt: string;
-  private readonly respondFileMemorySystemPrompt: string;
   private readonly timeZone: string;
 
   constructor(opts: GeminiAdapterOptions = {}) {
@@ -199,10 +192,6 @@ export class GeminiLlmAdapter implements LlmPort {
       this.models = ai.models as unknown as GeminiModelsClient;
     }
     this.botName = opts.botName ?? 'ICEstente';
-    this.respondSystemPrompt = buildRespondSystemPrompt(this.botName, false, false);
-    this.respondMemorySystemPrompt = buildRespondSystemPrompt(this.botName, true, false);
-    this.respondFileSystemPrompt = buildRespondSystemPrompt(this.botName, false, true);
-    this.respondFileMemorySystemPrompt = buildRespondSystemPrompt(this.botName, true, true);
     this.timeZone = opts.timeZone ?? 'America/Sao_Paulo';
   }
 
@@ -395,31 +384,24 @@ export class GeminiLlmAdapter implements LlmPort {
   }
 
   async respond(input: RespondInput): Promise<RespondOutput> {
+    const caps = {
+      checkMemory: input.checkMemory === true,
+      allowFile: input.allowFile === true,
+      allowSchedule: Boolean(input.scheduleTargets?.length),
+    };
+    const isStructured = caps.checkMemory || caps.allowFile || caps.allowSchedule;
     const userPrompt = buildRespondUserPrompt(input, this.timeZone, this.botName);
-    const systemInstruction = input.allowFile
-      ? input.checkMemory
-        ? this.respondFileMemorySystemPrompt
-        : this.respondFileSystemPrompt
-      : input.checkMemory
-        ? this.respondMemorySystemPrompt
-        : this.respondSystemPrompt;
-
-    const jsonSchema = input.allowFile
-      ? input.checkMemory
-        ? RESPOND_FILE_MEMORY_JSON_SCHEMA
-        : RESPOND_FILE_JSON_SCHEMA
-      : input.checkMemory
-        ? RESPOND_MEMORY_JSON_SCHEMA
-        : undefined;
+    const systemInstruction = buildRespondSystemPrompt(this.botName, caps);
+    const jsonSchema = buildRespondJsonSchema(caps);
 
     const res = await this.call({
       model: input.model,
       contents: [{ text: userPrompt }],
-      timeoutMs: input.allowFile ? 90_000 : 60_000,
+      timeoutMs: caps.allowFile ? 90_000 : 60_000,
       config: {
         systemInstruction,
         maxOutputTokens: input.maxOutputTokens,
-        temperature: input.allowFile ? 0.15 : input.intent === 'translate' ? 0.15 : 0.35,
+        temperature: caps.allowFile ? 0.15 : input.intent === 'translate' ? 0.15 : 0.35,
         ...(jsonSchema ? { responseMimeType: 'application/json', responseJsonSchema: jsonSchema } : {}),
       },
     });
@@ -428,26 +410,20 @@ export class GeminiLlmAdapter implements LlmPort {
     let text: string;
     let shouldConsolidate: boolean | undefined;
     let generatedFile: RespondOutput['generatedFile'];
+    let scheduledMessage: RespondOutput['scheduledMessage'];
 
-    if (input.allowFile) {
-      if (truncated) {
-        const usage = extractUsage(res, {
-          inputTokens: estimateTokens(systemInstruction) + estimateTokens(userPrompt),
-          outputTokens: input.maxOutputTokens,
-        });
-        return { text: '', usage, truncated: true };
-      }
-      const parsed = parseJsonObject(res.text, 'respond');
-      text = typeof parsed['reply'] === 'string' ? parsed['reply'].trim() : '';
-      generatedFile = parseGeneratedFileSpec(parsed['file']) ?? undefined;
-      if (!text && !generatedFile) {
-        throw new LlmError('Empty text response from Gemini', { retryable: true, possiblyBilled: true });
-      }
-      if (input.checkMemory) shouldConsolidate = parsed['shouldConsolidate'] === true;
-    } else if (input.checkMemory) {
+    if (caps.allowFile && truncated) {
+      const usage = extractUsage(res, {
+        inputTokens: estimateTokens(systemInstruction) + estimateTokens(userPrompt),
+        outputTokens: input.maxOutputTokens,
+      });
+      return { text: '', usage, truncated: true };
+    }
+
+    if (isStructured) {
       const raw = res.text?.trim() ?? '';
+      let parsed: Record<string, unknown> | null = null;
       if (truncated) {
-        let parsed: Record<string, unknown> | null = null;
         try {
           parsed = parseJsonObject(raw, 'respond');
         } catch {
@@ -455,18 +431,22 @@ export class GeminiLlmAdapter implements LlmPort {
         }
         if (parsed && typeof parsed['reply'] === 'string' && parsed['reply'].trim()) {
           text = parsed['reply'].trim();
-          shouldConsolidate = parsed['shouldConsolidate'] === true;
+          if (caps.checkMemory) shouldConsolidate = parsed['shouldConsolidate'] === true;
         } else {
           const recovered = extractTruncatedRespondJson(raw);
           if (!recovered) throw new LlmError('Response truncated (MAX_TOKENS)', { retryable: true, possiblyBilled: true });
           text = recovered.text;
-          shouldConsolidate = recovered.shouldConsolidate;
+          if (caps.checkMemory) shouldConsolidate = recovered.shouldConsolidate;
         }
       } else {
-        const parsed = parseJsonObject(raw, 'respond');
+        parsed = parseJsonObject(raw, 'respond');
         text = typeof parsed['reply'] === 'string' ? parsed['reply'].trim() : '';
-        if (!text) throw new LlmError('Empty text response from Gemini', { retryable: true, possiblyBilled: true });
-        shouldConsolidate = parsed['shouldConsolidate'] === true;
+        if (caps.checkMemory) shouldConsolidate = parsed['shouldConsolidate'] === true;
+        if (caps.allowFile) generatedFile = parseGeneratedFileSpec(parsed['file']) ?? undefined;
+        if (caps.allowSchedule) scheduledMessage = parseScheduleSpec(parsed['schedule']) ?? undefined;
+        if (!text && !generatedFile && !scheduledMessage) {
+          throw new LlmError('Empty text response from Gemini', { retryable: true, possiblyBilled: true });
+        }
       }
     } else {
       text = res.text?.trim() ?? '';
@@ -484,6 +464,7 @@ export class GeminiLlmAdapter implements LlmPort {
       ...(truncated ? { truncated: true } : {}),
       ...(shouldConsolidate !== undefined ? { shouldConsolidate } : {}),
       ...(generatedFile ? { generatedFile } : {}),
+      ...(scheduledMessage ? { scheduledMessage } : {}),
     };
   }
 

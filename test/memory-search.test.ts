@@ -274,6 +274,8 @@ describe('memory, bilingual search & selective retrieval', () => {
         assert.ok(reactionsTable, 'missing additive reactions table');
         const taskCols = (migrated.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>).map((c) => c.name);
         assert.deepEqual(taskCols, ['owner', 'id', 'chat_id', 'text', 'created_at'], 'missing additive tasks table');
+        const schedCols = (migrated.prepare('PRAGMA table_info(scheduled_messages)').all() as Array<{ name: string }>).map((c) => c.name);
+        assert.deepEqual(schedCols, ['owner', 'id', 'target_chat_id', 'text', 'send_at', 'created_at'], 'missing additive scheduled_messages table');
         assert.deepEqual(migrated.prepare('PRAGMA foreign_key_check').all(), []);
       } finally { migrated.close(); }
     } finally {

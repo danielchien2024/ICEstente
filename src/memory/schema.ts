@@ -138,6 +138,18 @@ CREATE TABLE tasks (
   PRIMARY KEY (owner, id)
 );
 
+-- Pending per-principal scheduled messages (deleted on send, cancel, or confirmed access loss).
+CREATE TABLE scheduled_messages (
+  owner TEXT NOT NULL,
+  id INTEGER NOT NULL,
+  target_chat_id TEXT NOT NULL REFERENCES chats(id),
+  text TEXT NOT NULL,
+  send_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (owner, id)
+);
+CREATE INDEX idx_scheduled_messages_send_at ON scheduled_messages (send_at);
+
 CREATE TABLE memory_changes (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   scope TEXT NOT NULL,

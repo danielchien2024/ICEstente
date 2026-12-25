@@ -1,25 +1,21 @@
 import type { ExtractMediaInput, RespondInput, SelectMediaInput } from '../app/ports.ts';
+import { createLocalClock } from '../domain/local-clock.ts';
 import type { Lang, StoredMessage } from '../domain/types.ts';
 
-/**
- * Builds the core system instruction reinforcing the assistant's identity as a bilingual
- * contextual interpreter for private & professional WhatsApp groups
- * (entrepreneurs, customs brokers, lawyers, accountants, technical leads, and friends).
- */
-export const RESPOND_MEMORY_JSON_SCHEMA = {
-  type: 'object',
-  properties: {
-    shouldConsolidate: {
-      type: 'boolean',
-      description: 'True only when unseen messages or the target introduce lasting facts or relevant changes not yet in <MEMORY>.',
-    },
-    reply: {
-      type: 'string',
-      description: 'Exact reply text to send to WhatsApp.',
-    },
-  },
-  required: ['shouldConsolidate', 'reply'],
-  propertyOrdering: ['shouldConsolidate', 'reply'],
+export interface RespondCapabilities {
+  checkMemory?: boolean;
+  allowFile?: boolean;
+  allowSchedule?: boolean;
+}
+
+const SHOULD_CONSOLIDATE_PROPERTY = {
+  type: 'boolean',
+  description: 'True only when unseen messages or the target introduce lasting facts or relevant changes not yet in <MEMORY>.',
+} as const;
+
+const PLAIN_REPLY_PROPERTY = {
+  type: 'string',
+  description: 'Exact reply text to send to WhatsApp.',
 } as const;
 
 const SPREADSHEET_CELL_SCHEMA = {
@@ -102,38 +98,88 @@ const FILE_REPLY_PROPERTY = {
   description: 'Short WhatsApp caption when file is generated, or full text reply when file is null.',
 } as const;
 
-export function buildRespondFileJsonSchema(checkMemory: boolean): Record<string, unknown> {
-  const fields = checkMemory ? ['shouldConsolidate', 'reply', 'file'] : ['reply', 'file'];
-  return {
-    type: 'object',
-    properties: {
-      ...(checkMemory ? { shouldConsolidate: RESPOND_MEMORY_JSON_SCHEMA.properties.shouldConsolidate } : {}),
-      reply: FILE_REPLY_PROPERTY,
-      file: GENERATED_FILE_SCHEMA,
+const SCHEDULE_SCHEMA = {
+  type: ['object', 'null'],
+  description: 'Scheduled message payload when the user asked to schedule/send a message later; null otherwise or when destination/time is ambiguous or ineligible.',
+  properties: {
+    targetChatId: {
+      type: 'string',
+      description: 'Exact chatId from <SCHEDULE_TARGETS> (never invent an ID).',
     },
-    required: fields,
-    propertyOrdering: fields,
-  };
+    text: {
+      type: 'string',
+      description: 'Exact message text to send to the destination at the scheduled time.',
+    },
+    sendAt: {
+      type: ['string', 'null'],
+      description: 'Explicit future local date/time "YYYY-MM-DD HH:mm" in the configured time zone, or null when no exact time was specified (applies default Mon-Fri 09:00-16:00 window).',
+    },
+  },
+  required: ['targetChatId', 'text', 'sendAt'],
+  propertyOrdering: ['targetChatId', 'text', 'sendAt'],
+} as const;
+
+/** Composes the structured JSON response schema from active turn capabilities (undefined for plain text). */
+export function buildRespondJsonSchema(caps: RespondCapabilities): Record<string, unknown> | undefined {
+  if (!caps.checkMemory && !caps.allowFile && !caps.allowSchedule) return undefined;
+  const fields: string[] = [];
+  const properties: Record<string, unknown> = {};
+  if (caps.checkMemory) {
+    fields.push('shouldConsolidate');
+    properties['shouldConsolidate'] = SHOULD_CONSOLIDATE_PROPERTY;
+  }
+  fields.push('reply');
+  properties['reply'] = caps.allowFile ? FILE_REPLY_PROPERTY : PLAIN_REPLY_PROPERTY;
+  if (caps.allowFile) {
+    fields.push('file');
+    properties['file'] = GENERATED_FILE_SCHEMA;
+  }
+  if (caps.allowSchedule) {
+    fields.push('schedule');
+    properties['schedule'] = SCHEDULE_SCHEMA;
+  }
+  return { type: 'object', properties, required: fields, propertyOrdering: fields };
 }
 
-export function buildRespondSystemPrompt(botName = 'ICEstente', checkMemory = false, allowFile = false): string {
-  const memoryRules = checkMemory
-    ? `\n- Defina "shouldConsolidate" como true SOMENTE quando as mensagens recentes ou o alvo trouxerem fatos novos duradouros ou alterações relevantes (decisões, prazos, valores, papéis, pessoas ou correções — mesmo em 1 mensagem ou dentro de uma tradução) que ainda não constam em <MEMORY>.
-- Defina "shouldConsolidate" como false para perguntas ao assistente, conversa fiada, saudações, confirmações triviais, traduções sem fato novo relevante ou fatos já registrados sem mudança em <MEMORY>.`
-    : '';
-  const outputBlock = allowFile
-    ? `\n\nRetorne exclusivamente JSON válido conforme o schema: { ${checkMemory ? '"shouldConsolidate": boolean, ' : ''}"reply": string, "file": object | null }.
-- Se o usuário estiver apenas fazendo uma pergunta pontual sobre informações existentes (sem pedir criação, exportação, versão traduzida ou ajuste de arquivo), defina "file": null e coloque a resposta normal em "reply".
-- Se o usuário pedir criação/exportação, versão/tradução de um documento em foco ou ajuste em arquivo gerado, coloque em "reply" uma legenda curta (1–2 frases) no idioma adequado explicando o que foi gerado e preencha "file" SOMENTE com dados estruturados limpos (nunca XML ou CSV bruto):
-  • Use "xlsx" como padrão para planilhas e tabelas (até 5 abas, até 500 linhas no total e 30 colunas por aba). Use strings para códigos, SKUs, telefones, HS/NCM, contêineres e zeros à esquerda; números apenas para quantidades/valores numéricos puros.
-  • Use "csv" SOMENTE quando o usuário pedir CSV explicitamente (1 aba).
-  • Use "docx" para relatórios, contratos, PDFs, documentos de texto e minutas estruturadas (até 40 seções e 300 blocos no total: paragraph, bullet, numbered, table).
-  • Ao traduzir ou gerar versão completa de um documento em foco (".docx" para texto/PDF/Word; ".xlsx" para planilhas), entregue o documento COMPLETO traduzido na ordem original, sem resumir nem omitir cláusulas, parágrafos, cabeçalhos ou linhas. Só avise na legenda ("reply") sobre leitura incompleta se a fonte contiver "[leitura parcial]".
-  • Se o usuário pedir PDF como arquivo de saída, gere "docx" (documento/relatório) ou "xlsx" (planilha/tabela) e defina "requestedPdf": true (caso contrário, false) — o sistema incluirá o aviso de exportação para PDF automaticamente.
-  • Respeite o idioma pedido para o arquivo (PT-BR, chinês simplificado, inglês ou bilíngue) e preserve termos técnicos e códigos de comércio exterior (Incoterms, HS/NCM, SKUs, contêineres) na grafia original.${memoryRules}`
-    : checkMemory
-      ? `\n\nRetorne exclusivamente JSON válido conforme o schema: { "shouldConsolidate": boolean, "reply": string }.
-- Coloque em "reply" exatamente o texto da resposta para o WhatsApp (em intent=translate, apenas a tradução).${memoryRules}`
+export function buildRespondSystemPrompt(botName = 'ICEstente', caps: RespondCapabilities = {}): string {
+  const schemaFields: string[] = [];
+  const rules: string[] = [];
+  if (caps.checkMemory) {
+    schemaFields.push('"shouldConsolidate": boolean');
+    rules.push(
+      '\n- Defina "shouldConsolidate" como true SOMENTE quando as mensagens recentes ou o alvo trouxerem fatos novos duradouros ou alterações relevantes (decisões, prazos, valores, papéis, pessoas ou correções — mesmo em 1 mensagem ou dentro de uma tradução) que ainda não constam em <MEMORY>.',
+      '\n- Defina "shouldConsolidate" como false para perguntas ao assistente, conversa fiada, saudações, confirmações triviais, traduções sem fato novo relevante ou fatos já registrados sem mudança em <MEMORY>.',
+    );
+  }
+  schemaFields.push('"reply": string');
+  if (!caps.allowFile && !caps.allowSchedule) {
+    rules.push('\n- Coloque em "reply" exatamente o texto da resposta para o WhatsApp (em intent=translate, apenas a tradução).');
+  }
+  if (caps.allowFile) {
+    schemaFields.push('"file": object | null');
+    rules.push(
+      '\n- Se o usuário estiver apenas fazendo uma pergunta pontual sobre informações existentes (sem pedir criação, exportação, versão traduzida ou ajuste de arquivo), defina "file": null e coloque a resposta normal em "reply".',
+      '\n- Se o usuário pedir criação/exportação, versão/tradução de um documento em foco ou ajuste em arquivo gerado, coloque em "reply" uma legenda curta (1–2 frases) no idioma adequado explicando o que foi gerado e preencha "file" SOMENTE com dados estruturados limpos (nunca XML ou CSV bruto):',
+      '\n  • Use "xlsx" como padrão para planilhas e tabelas (até 5 abas, até 500 linhas no total e 30 colunas por aba). Use strings para códigos, SKUs, telefones, HS/NCM, contêineres e zeros à esquerda; números apenas para quantidades/valores numéricos puros.',
+      '\n  • Use "csv" SOMENTE quando o usuário pedir CSV explicitamente (1 aba).',
+      '\n  • Use "docx" para relatórios, contratos, PDFs, documentos de texto e minutas estruturadas (até 40 seções e 300 blocos no total: paragraph, bullet, numbered, table).',
+      '\n  • Ao traduzir ou gerar versão completa de um documento em foco (".docx" para texto/PDF/Word; ".xlsx" para planilhas), entregue o documento COMPLETO traduzido na ordem original, sem resumir nem omitir cláusulas, parágrafos, cabeçalhos ou linhas. Só avise na legenda ("reply") sobre leitura incompleta se a fonte contiver "[leitura parcial]".',
+      '\n  • Se o usuário pedir PDF como arquivo de saída, gere "docx" (documento/relatório) ou "xlsx" (planilha/tabela) e defina "requestedPdf": true (caso contrário, false) — o sistema incluirá o aviso de exportação para PDF automaticamente.',
+      '\n  • Respeite o idioma pedido para o arquivo (PT-BR, chinês simplificado, inglês ou bilíngue) e preserve termos técnicos e códigos de comércio exterior (Incoterms, HS/NCM, SKUs, contêineres) na grafia original.',
+    );
+  }
+  if (caps.allowSchedule) {
+    schemaFields.push('"schedule": object | null');
+    rules.push(
+      '\n- Se o usuário NÃO pediu para agendar o envio futuro de uma mensagem/lembrete, defina "schedule": null.',
+      '\n- Se pediu para agendar um envio futuro, preencha "schedule" usando um "targetChatId" listado EXATAMENTE em <SCHEDULE_TARGETS> (o próprio DM ou um grupo elegível inequívoco). Se o destino pedido não estiver na lista ou o nome do grupo for ambíguo, defina "schedule": null e peça confirmação em "reply".',
+      '\n- Em "schedule.text", escreva a mensagem exata pronta para enviar ao destino. Em "schedule.sendAt", use "YYYY-MM-DD HH:mm" no fuso de current_local_time quando houver data/hora futura explícita (ou "09:00" do próximo dia útil se pedir explicitamente próximo dia útil), ou null quando não houver horário exato / pedir horário comercial (janela padrão seg–sex 09:00–16:00, indo para 09:00 do próximo dia útil fora da janela).',
+      '\n- Quando preencher "schedule", mantenha "reply" breve (1 frase curta), pois o sistema anexará automaticamente #ID, destino, data/hora local, /sx e o texto agendado.',
+    );
+  }
+  const outputBlock =
+    caps.checkMemory || caps.allowFile || caps.allowSchedule
+      ? `\n\nRetorne exclusivamente JSON válido conforme o schema: { ${schemaFields.join(', ')} }.${rules.join('')}`
       : '';
   return `Você é o ${botName}, intérprete conversacional bilíngue (pt-BR ⇄ zh-Hans) para grupos e conversas privadas do WhatsApp. Você NÃO é um tradutor literal automático. Responda de forma natural, concisa e útil, sem saudações ou repetições.
 
@@ -298,6 +344,13 @@ export function buildRespondUserPrompt(input: RespondInput, timeZone = 'America/
     `intent: ${input.intent}`,
     `default_response_lang: ${langLabel}`,
     `target_unavailable: ${input.targetUnavailable}`,
+    ...(input.currentTimeMs !== undefined
+      ? (() => {
+          const clock = createLocalClock(timeZone);
+          const p = clock.parts(input.currentTimeMs);
+          return [`current_local_time: ${clock.formatDateTime(input.currentTimeMs)} (${p.weekday}, ${timeZone})`];
+        })()
+      : []),
     '</REQUEST_META>',
   ];
 
@@ -307,6 +360,13 @@ export function buildRespondUserPrompt(input: RespondInput, timeZone = 'America/
 
   if (input.memory?.length) lines.push('', '<MEMORY>', ...input.memory, '</MEMORY>');
   if (input.tasks?.length) lines.push('', '<OPEN_TASKS>', ...input.tasks, '</OPEN_TASKS>');
+  if (input.scheduleTargets?.length) {
+    lines.push('', '<SCHEDULE_TARGETS>');
+    for (const t of input.scheduleTargets) {
+      lines.push(`${t.chatId} | ${t.type === 'direct' ? 'DM próprio' : 'grupo'} | ${t.name}`);
+    }
+    lines.push('</SCHEDULE_TARGETS>');
+  }
   lines.push('', '<CONVERSATION_CONTEXT>');
   for (const m of contextMessages) {
     const group = input.groupNames?.[m.chatId];

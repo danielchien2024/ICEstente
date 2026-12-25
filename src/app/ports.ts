@@ -1,6 +1,7 @@
 import type { TokenUsage } from '../budget/pricing.ts';
 import type { GeneratedFileSpec } from '../domain/file-gen.ts';
 import type { BotIdentity } from '../domain/interaction.ts';
+import type { ScheduleSpec, ScheduleTarget } from '../domain/schedules.ts';
 import type { ChatType, DetectedLang, Intent, Lang, PersonRef, StoredMessage } from '../domain/types.ts';
 
 export interface Clock {
@@ -132,6 +133,10 @@ export interface RespondInput {
   memory?: readonly string[];
   /** Read-only open tasks for the current Admin/ICE DM principal (omitted when empty or outside Admin/ICE DM). */
   tasks?: readonly string[];
+  /** Eligible destinations for natural scheduled messages in Admin/ICE DMs (enables optional `schedule` JSON field). */
+  scheduleTargets?: readonly ScheduleTarget[];
+  /** Current epoch ms (included in `<REQUEST_META>` as `current_local_time` when scheduling is active). */
+  currentTimeMs?: number;
   groupNames?: Readonly<Record<string, string>>;
   chatId: string;
   chatType: ChatType;
@@ -160,6 +165,7 @@ export interface RespondOutput {
   truncated?: boolean;
   shouldConsolidate?: boolean;
   generatedFile?: GeneratedFileSpec;
+  scheduledMessage?: ScheduleSpec;
 }
 
 /** Thrown when a streamed media download exceeds its format byte cap and is aborted early. */

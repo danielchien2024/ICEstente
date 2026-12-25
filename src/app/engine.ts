@@ -39,6 +39,7 @@ import { AuthService, type ParticipantChange } from './auth-service.ts';
 import { finalizeGeneratedFileReply, type BuiltGeneratedFile } from './file-generator.ts';
 import { initialMediaMeta, MediaExtractor } from './media-extractor.ts';
 import { type Clock, type LlmPort, type Logger, type RespondOutput, type WhatsAppPort } from './ports.ts';
+import { ScheduleService } from './schedules-service.ts';
 import { TaskService } from './tasks-service.ts';
 import { Transcriber } from './transcriber.ts';
 
@@ -49,6 +50,7 @@ type MessageOutcome =
   | { status: 'batched'; messageId: number }
   | { status: 'help_replied'; responseWaId: string }
   | { status: 'task_replied'; responseWaId: string }
+  | { status: 'schedule_replied'; responseWaId: string }
   | { status: 'denied'; requestId: number; reason: string }
   | { status: 'replied'; requestId: number; responseWaId: string; responseLang: Lang; sources: number[]; costMicros: number }
   | { status: 'failed'; requestId: number; reason: string };
@@ -127,6 +129,7 @@ export class SinoBridgeEngine {
   readonly transcriber: Transcriber;
   readonly media: MediaExtractor;
   readonly tasks: TaskService;
+  readonly schedules: ScheduleService;
   private readonly store: Store;
   private readonly wa: WhatsAppPort;
   private readonly llm: LlmPort;
@@ -174,6 +177,13 @@ export class SinoBridgeEngine {
       auth: this.auth,
       isStopping: () => this.stopping,
       enqueueChatTask: (chatId, fn) => this.enqueueChatTask(chatId, fn),
+    });
+    this.schedules = new ScheduleService({
+      ...deps,
+      auth: this.auth,
+      isStopping: () => this.stopping,
+      enqueueChatTask: (chatId, fn) => this.enqueueChatTask(chatId, fn),
+      sendAndStore: (chatId, text, authorized) => this.sendAndStoreReply(chatId, text, undefined, authorized),
     });
   }
 
@@ -284,6 +294,7 @@ export class SinoBridgeEngine {
     await this.auth.onReconnect();
     this.memory.wake();
     await this.tasks.processDailyReminders();
+    await this.schedules.processDueAndCompact();
   }
 
   /** Stops accepting new messages and passive transcriptions while letting in-flight work finish. */
@@ -291,10 +302,11 @@ export class SinoBridgeEngine {
     this.stopping = true;
   }
 
-  /** Periodic engine maintenance (unauthorized group leaves and weekday task reminders). */
+  /** Periodic engine maintenance (unauthorized group leaves, task reminders, and scheduled messages). */
   async runMaintenance(): Promise<void> {
     await this.auth.processPendingLeaves();
     await this.tasks.processDailyReminders();
+    await this.schedules.processDueAndCompact();
   }
 
   async drainTranscriptions(): Promise<number> {
@@ -333,10 +345,13 @@ export class SinoBridgeEngine {
       senderId = check.identity.personId;
       this.store.ensureChat(msg.chatId, 'direct', msg.chatName ?? msg.senderName ?? null, now);
       this.store.setChatStatus(msg.chatId, 'active', null, null, now);
-      const taskOutcome = await this.tasks.tryHandleDirectMessage(msg, senderId, now, () => {
+      const flushBatch = () => {
         if (this.pendingBatches.has(msg.chatId)) void this.flushChatBatch(msg.chatId);
-      });
+      };
+      const taskOutcome = await this.tasks.tryHandleDirectMessage(msg, senderId, now, flushBatch);
       if (taskOutcome) return taskOutcome;
+      const scheduleOutcome = await this.schedules.tryHandleDirectMessage(msg, senderId, now, flushBatch);
+      if (scheduleOutcome) return scheduleOutcome;
     } else {
       const status = await this.auth.checkGroupForMessage(msg.chatId, msg.chatName, msg.offline ? undefined : msg.timestamp);
       if (status !== 'active') return { status: 'ignored', reason: `group_${status}` };
@@ -963,6 +978,13 @@ export class SinoBridgeEngine {
       : targets;
     const openTasks =
       privatePersonal && !msg.isForwarded && memoryScope ? this.tasks.promptLines(memoryScope) : [];
+    const scheduleTargets =
+      privatePersonal && !msg.isForwarded && (msg.kind === 'text' || msg.kind === 'audio') && memoryScope
+        ? [
+            { chatId: msg.chatId, type: 'direct' as const, name: requesterName ?? (privateIce ? 'ICE' : 'DM') },
+            ...eligible.map((g) => ({ chatId: g.id, type: 'group' as const, name: g.name ?? 'grupo sem nome' })),
+          ]
+        : undefined;
 
     // Generate response through centralized auth + budget boundary with bounded retries and truncation recovery.
     const estimatedInput =
@@ -970,7 +992,8 @@ export class SinoBridgeEngine {
       ctx.estimatedTokens +
       estimateTokens(effectiveInstruction) +
       estimateTokens(safeFallback) +
-      (openTasks.length ? estimateTokens(openTasks.join('\n')) : 0);
+      (openTasks.length ? estimateTokens(openTasks.join('\n')) : 0) +
+      (scheduleTargets ? estimateTokens(scheduleTargets.map((t) => t.name).join(' ')) + scheduleTargets.length * 10 : 0);
     let respondMaxOutput = fileIntent.active ? FILE_GEN_MAX_OUTPUT_TOKENS : 2048;
 
     const startedAt = this.clock.now();
@@ -998,6 +1021,7 @@ export class SinoBridgeEngine {
             targetUnavailable,
             context, memory: ctx.memory, groupNames: ctx.groupNames,
             ...(openTasks.length ? { tasks: openTasks } : {}),
+            ...(scheduleTargets ? { scheduleTargets, currentTimeMs: this.clock.now() } : {}),
             checkMemory,
             ...(fileIntent.active ? { allowFile: true } : {}),
             model,
@@ -1045,6 +1069,19 @@ export class SinoBridgeEngine {
         };
     if (resolved.warning) {
       this.log.warn(resolved.warning.event, { requestId, chatId: msg.chatId, detail: resolved.warning.detail });
+    }
+    if (scheduleTargets && finalOut.scheduledMessage && !finalOut.truncated && memoryScope) {
+      const confirmation = await this.schedules.tryRegisterFromModel({
+        owner: memoryScope,
+        chatId: msg.chatId,
+        spec: finalOut.scheduledMessage,
+        eligibleTargets: scheduleTargets,
+        lang: responseLang,
+        canSendReply: evidenceAuthorized,
+      });
+      if (confirmation) {
+        resolved.text = resolved.text ? `${resolved.text}\n\n${confirmation}` : confirmation;
+      }
     }
 
     const extraMemoryIds: number[] = [];

@@ -1,3 +1,4 @@
+import type { LocalTimeParts } from './local-clock.ts';
 import { detectLang } from './text.ts';
 import type { Lang } from './types.ts';
 
@@ -12,12 +13,6 @@ export interface StoredTask {
   chatId: string;
   text: string;
   createdAt: number;
-}
-
-export interface LocalTimeParts {
-  date: string;
-  weekday: string;
-  hour: number;
 }
 
 /** Deterministic, case-insensitive parser for `/t`, `/t <text>`, and `/ok <id...>` commands (0 AI calls). */
@@ -42,37 +37,6 @@ export function parseTaskCommand(raw: string | null | undefined): TaskCommand | 
     if (!ids.includes(id)) ids.push(id);
   }
   return { kind: 'done', ids };
-}
-
-export function createLocalClock(timeZone: string): (ms: number) => LocalTimeParts {
-  const dtf = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    weekday: 'short',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    hourCycle: 'h23',
-  });
-  return (ms: number): LocalTimeParts => {
-    let year = '';
-    let month = '';
-    let day = '';
-    let weekday = '';
-    let hour = 0;
-    for (const p of dtf.formatToParts(ms)) {
-      if (p.type === 'year') year = p.value;
-      else if (p.type === 'month') month = p.value;
-      else if (p.type === 'day') day = p.value;
-      else if (p.type === 'weekday') weekday = p.value;
-      else if (p.type === 'hour') hour = Number(p.value) % 24;
-    }
-    return { date: `${year}-${month}-${day}`, weekday, hour };
-  };
-}
-
-export function isWeekday(weekday: string): boolean {
-  return weekday !== 'Sat' && weekday !== 'Sun';
 }
 
 export function isCreatedBeforeLocalNine(created: LocalTimeParts, todayDate: string): boolean {

@@ -1,6 +1,5 @@
 import type { Config } from '../config.ts';
 import {
-  createLocalClock,
   formatTaskCreated,
   formatTaskInvalidId,
   formatTaskList,
@@ -8,14 +7,13 @@ import {
   formatTasksDone,
   formatTasksForPrompt,
   isCreatedBeforeLocalNine,
-  isWeekday,
   parseTaskCommand,
   pickMostRecentTaskChatId,
   resolveTaskLang,
-  type LocalTimeParts,
   type StoredTask,
   type TaskCommand,
 } from '../domain/tasks.ts';
+import { createLocalClock, isWeekday, type LocalClock } from '../domain/local-clock.ts';
 import type { InboundMessage, Lang } from '../domain/types.ts';
 import type { Store } from '../memory/store.ts';
 import { TaskStore } from '../memory/tasks-store.ts';
@@ -56,7 +54,7 @@ export class TaskService {
   private readonly log: Logger;
   private readonly isStopping: () => boolean;
   private readonly enqueueChatTask: TaskServiceDeps['enqueueChatTask'];
-  private readonly localClock: (ms: number) => LocalTimeParts;
+  private readonly localClock: LocalClock;
   private readonly seenWaIds = new Set<string>();
   private reminderRun: Promise<string[]> | null = null;
 
@@ -168,7 +166,7 @@ export class TaskService {
     if (owners.length === 0 || this.isStopping() || !this.auth.isConnected()) return [];
 
     const now = this.clock.now();
-    const local = this.localClock(now);
+    const local = this.localClock.parts(now);
     if (!isWeekday(local.weekday) || local.hour < 9) return [];
 
     const sentChats: string[] = [];
@@ -178,7 +176,7 @@ export class TaskService {
       if (this.store.getKv(kvKey) === local.date) continue;
 
       let open = this.tasks.listOpenTasks(owner);
-      if (!open.some((t) => isCreatedBeforeLocalNine(this.localClock(t.createdAt), local.date))) {
+      if (!open.some((t) => isCreatedBeforeLocalNine(this.localClock.parts(t.createdAt), local.date))) {
         this.store.setKv(kvKey, local.date, now);
         continue;
       }
