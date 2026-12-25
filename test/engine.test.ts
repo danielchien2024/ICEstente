@@ -141,17 +141,28 @@ describe('ICEstenteEngine (offline end-to-end)', () => {
       members: [{ jid: BOT_JID }, { jid: AUTH_JID }, { jid: ICE_JID }, { jid: FRIEND_JID }],
     });
     wa.groups.set(gIceOnly, [{ jid: BOT_JID }, { jid: ICE_JID }, { jid: FRIEND_JID }]);
-    wa.groupNames.set(gIceOnly, 'Lótus');
+    wa.groupNames.set(gIceOnly, '深圳工厂');
 
     await engine.onMessage(makeGroupMsg(gShared, { messageId: 'm_shared', text: 'Embarque Maré dia 25', timestamp: clock.now() }));
-    await engine.onMessage(makeGroupMsg(gIceOnly, { messageId: 'm_iceonly', text: 'Segredo Lótus 999', timestamp: clock.now() }));
+    await engine.onMessage(makeGroupMsg(gIceOnly, { messageId: 'm_iceonly', text: 'Segredo 深圳工厂 999', timestamp: clock.now() }));
 
-    // ICE DM reads both groups; Admin DM reads only Admin∩ICE (Maré) + cross-DM Admin history.
-    await engine.onMessage(makeDmMsg(ICE_JID, { text: 'Lótus 999?', timestamp: clock.now() + 1000 }));
+    // ICE DM reads both groups (Han group name & Latin name adjacent to Han), and keeps quoted prior reply from another eligible group readable.
+    await engine.onMessage(makeDmMsg(ICE_JID, { text: '帮我看看深圳工厂今天说了什么', timestamp: clock.now() + 1000 }));
     assert.ok(llm.respondCalls.at(-1)!.context.some((m) => m.waId === 'm_iceonly'));
+    const priorSzReplyWaId = wa.sent.at(-1)!.waId;
+
+    await engine.onMessage(makeDmMsg(ICE_JID, {
+      text: '看看Maré今天确认了吗',
+      quoted: { messageId: priorSzReplyWaId, sender: { jid: BOT_JID } },
+      timestamp: clock.now() + 1500,
+    }));
+    const quotedCrossCall = llm.respondCalls.at(-1)!;
+    assert.equal(quotedCrossCall.targetUnavailable, false);
+    assert.ok(quotedCrossCall.targets.some((m) => m.waId === priorSzReplyWaId));
+    assert.ok(quotedCrossCall.context.some((m) => m.waId === 'm_shared'));
 
     await engine.onMessage(makeDmMsg(AUTH_JID, { text: 'Nota do Admin sobre Maré', timestamp: clock.now() + 2000 }));
-    await engine.onMessage(makeDmMsg(ADMIN2, { text: 'Como ficou Maré e Lótus?', timestamp: clock.now() + 3000 }));
+    await engine.onMessage(makeDmMsg(ADMIN2, { text: 'Como ficou Maré e 深圳工厂?', timestamp: clock.now() + 3000 }));
     const adminCtx = llm.respondCalls.at(-1)!.context;
     assert.ok(adminCtx.some((m) => m.waId === 'm_shared'));
     assert.ok(adminCtx.some((m) => m.text === 'Nota do Admin sobre Maré'));
@@ -190,7 +201,7 @@ describe('ICEstenteEngine (offline end-to-end)', () => {
     budget.reserve({ task: 'respond', model: 'gemini-4-hydrogen', passive: false, estimate: { inputTokens: 100, outputTokens: 10 }, now: clock.now() });
     const aRow = store.insertMessage({ chatId: gShared, waId: 'rec_a', senderId: FRIEND_JID, senderName: 'W', timestamp: clock.now(), kind: 'audio', text: null, lang: 'und', isBot: false, isForwarded: false, audioSeconds: 5, mediaRef: 'r', mediaStatus: 'processing' });
     const mRow = store.insertMessage({ chatId: gShared, waId: 'rec_m', senderId: FRIEND_JID, senderName: 'W', timestamp: clock.now(), kind: 'document', text: null, lang: 'und', isBot: false, isForwarded: false, audioSeconds: null, mediaRef: 'r2', mediaStatus: 'processing' });
-    store.insertRequest({ chatId: gShared, triggerMessageId: aRow.id, requesterId: AUTH_JID, intent: 'ask', targetKind: 'self' }, clock.now());
+    store.insertRequest(aRow.id);
     const report = engine.recover();
     assert.deepEqual(report, { staleReservationsSettled: 1, staleTranscriptsRequeued: 1, staleMediaRequeued: 1, staleRequestsExpired: 1 });
     assert.equal(store.getMessage(aRow.id)?.mediaStatus, 'pending');

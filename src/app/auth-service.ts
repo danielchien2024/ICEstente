@@ -1,19 +1,15 @@
 import type { Config } from '../config.ts';
-import { evaluateGroupAccess, isAuthorizer, normalizeJid, phoneJid, refIds, type ResolvedPerson } from '../domain/identity.ts';
+import { evaluateGroupAccess, isAuthorizer, isGroupJid, normalizeJid, phoneJid, refIds, type ResolvedPerson } from '../domain/identity.ts';
 import type { ParticipantRole, PersonRef, StoredMessage } from '../domain/types.ts';
 import { ADMIN_MEMORY_SCOPE, type ChatRow, type ChatStatus, type ResolvedIdentity, type Store } from '../memory/store.ts';
-import type { Clock, Logger, WhatsAppPort } from './ports.ts';
+import type { Clock, Logger, ParticipantChange, WhatsAppPort } from './ports.ts';
 
 export type AccessScope = 'local' | 'ice' | 'admin';
+type ScheduleTargetAccess = 'authorized' | 'revoked' | 'defer';
 
 interface DirectAuthResult {
   authorized: boolean;
   identity: ResolvedIdentity;
-}
-
-export interface ParticipantChange {
-  action: 'add' | 'remove' | 'modify';
-  participants: readonly PersonRef[];
 }
 
 /** Re-verify cached group status periodically even if a WhatsApp participant event is missed. */
@@ -43,6 +39,7 @@ export class AuthService {
   private readonly log: Logger;
   private readonly inFlightEval = new Map<string, Promise<ChatStatus>>();
   private readonly transient = new Map<string, TransientGroupState>();
+  private readonly iceEntries: ReadonlySet<string>;
   private evalGeneration = 0;
 
   constructor(deps: { store: Store; wa: WhatsAppPort; config: Config; clock: Clock; log: Logger }) {
@@ -51,16 +48,16 @@ export class AuthService {
     this.config = deps.config;
     this.clock = deps.clock;
     this.log = deps.log;
+    this.iceEntries = new Set(deps.config.iceId ? [deps.config.iceId] : []);
   }
 
   /** Persists LID↔phone links whenever the transport reports contacts or participants. */
   registerIdentities(refs: readonly PersonRef[]): void {
-    const now = this.clock.now();
-    for (const ref of refs) this.store.resolve(ref, now);
+    for (const ref of refs) this.store.resolve(ref);
   }
 
   checkDirectSender(sender: PersonRef): DirectAuthResult {
-    const identity = this.store.resolve(sender, this.clock.now());
+    const identity = this.store.resolve(sender);
     const person: ResolvedPerson = { jid: identity.jid, phone: identity.phone };
     const authorized = isAuthorizer(person, this.config.authorizers);
     return { authorized, identity };
@@ -95,34 +92,46 @@ export class AuthService {
     return this.personalDirectScope(chatId) === scope && (await this.isChatAuthorized(chatId));
   }
 
-  private resolveIce(now: number): ResolvedIdentity | null {
-    const principal = this.config.iceId;
-    if (!principal) return null;
-    return this.store.resolve({ jid: principal.includes('@') ? principal : phoneJid(principal) }, now);
+  private matchesConfigured(ref: PersonRef, entries: ReadonlySet<string>): boolean {
+    if (entries.size === 0) return false;
+    const resolved = this.store.resolve(ref);
+    const ids = refIds(ref);
+    if (isAuthorizer({ jid: resolved.jid, phone: resolved.phone }, entries)) return true;
+    if (ids.lid && entries.has(ids.lid)) return true;
+    for (const entry of entries) {
+      const target = this.store.resolve({ jid: entry.includes('@') ? entry : phoneJid(entry) });
+      if (resolved.jid === target.jid || resolved.personId === target.personId) return true;
+    }
+    return false;
   }
 
   isIce(ref: PersonRef): boolean {
-    const now = this.clock.now();
-    const ice = this.resolveIce(now);
-    if (!ice) return false;
-    const resolved = this.store.resolve(ref, now);
-    return resolved.jid === ice.jid || resolved.personId === ice.personId;
+    return this.matchesConfigured(ref, this.iceEntries);
   }
 
   /** Unified Admin identity (all configured ADMIN_NUMBERS/LIDs, strictly distinct from ICE). */
   isAdmin(ref: PersonRef): boolean {
-    if (this.config.admins.size === 0) return false;
-    const now = this.clock.now();
-    if (this.isIce(ref)) return false;
-    const resolved = this.store.resolve(ref, now);
-    const ids = refIds(ref);
-    if (isAuthorizer({ jid: resolved.jid, phone: resolved.phone }, this.config.admins)) return true;
-    if (ids.lid && this.config.admins.has(ids.lid)) return true;
-    for (const entry of this.config.admins) {
-      const adminResolved = this.store.resolve({ jid: entry.includes('@') ? entry : phoneJid(entry) }, now);
-      if (resolved.jid === adminResolved.jid || resolved.personId === adminResolved.personId) return true;
+    return this.config.admins.size > 0 && !this.isIce(ref) && this.matchesConfigured(ref, this.config.admins);
+  }
+
+  /** Validates whether `owner` may still dispatch a scheduled message to `targetChatId`. */
+  async checkScheduleTarget(owner: string, targetChatId: string): Promise<ScheduleTargetAccess> {
+    if (!this.isConnected()) return 'defer';
+    if (!isGroupJid(targetChatId)) {
+      return (await this.isPersonalDirectAuthorized(owner, targetChatId)) ? 'authorized' : 'revoked';
     }
-    return false;
+    const isAdminOwner = owner === this.adminMemoryScope;
+    const isIceOwner = owner === this.iceMemoryScope;
+    if (!this.config.iceId || (!isAdminOwner && !isIceOwner)) return 'revoked';
+    const existing = this.store.getChat(targetChatId);
+    if (!existing || existing.status === 'left' || existing.status === 'unauthorized') return 'revoked';
+
+    const status = await this.checkGroupForMessage(targetChatId);
+    if (!this.isConnected() || status === 'suspended') return 'defer';
+    if (status !== 'active') return 'revoked';
+
+    const hasIce = this.store.hasIcePresence(targetChatId, this.config.iceId);
+    return hasIce && (isIceOwner || this.store.hasAdminPresence(targetChatId)) ? 'authorized' : 'revoked';
   }
 
   participantRole(ref: PersonRef): ParticipantRole {
@@ -273,7 +282,7 @@ export class AuthService {
     const existing = this.store.getChat(chatId);
     const fresh = existing?.evaluatedAt != null && this.clock.now() - existing.evaluatedAt < STATUS_RECHECK_TTL_MS;
     if (fresh && (existing.status === 'active' || existing.status === 'pending_leave' || existing.status === 'unauthorized')) {
-      if (chatName && existing.name !== chatName) this.store.ensureChat(chatId, 'group', chatName, this.clock.now());
+      if (chatName && existing.name !== chatName) this.store.ensureChat(chatId, 'group', chatName);
       return existing.status;
     }
     return this.evaluateGroup(chatId, { chatName, liveMessageTs });
@@ -292,13 +301,13 @@ export class AuthService {
     const now = this.clock.now();
 
     if (change.action === 'remove') {
-      const botRemoved = this.includesBot(change.participants, now);
+      const botRemoved = this.includesBot(change.participants);
       if (change.participants.some((p) => this.isIce(p)) || botRemoved) this.store.setIcePresence(chatId, null, now);
       if (change.participants.some((p) => this.isAdmin(p)) || botRemoved) this.store.setAdminPresence(chatId, false);
       if (botRemoved) {
         this.transient.delete(chatId);
         return this.enqueueEval(chatId, async () => {
-          const existing = this.store.ensureChat(chatId, 'group', null, now);
+          const existing = this.store.ensureChat(chatId, 'group', null);
           if (existing.status !== 'left') {
             this.store.setChatStatus(chatId, 'left', null, this.clock.now());
             this.log.info('auth.group_bot_removed', { chatId, prevStatus: existing.status });
@@ -351,7 +360,7 @@ export class AuthService {
         this.log.info('auth.group_left', { chatId: g.id });
         left.push(g.id);
       } catch (err) {
-        this.log.error('auth.group_leave_failed', { chatId: g.id, error: err instanceof Error ? err.message : String(err) });
+        this.log.error('auth.group_leave_failed', { chatId: g.id, error: err });
       }
     }
     return left;
@@ -374,7 +383,7 @@ export class AuthService {
   ): Promise<ChatStatus> {
     const now = this.clock.now();
     const gen = this.evalGeneration;
-    const prev = this.store.ensureChat(chatId, 'group', opts.chatName ?? null, now);
+    const prev = this.store.ensureChat(chatId, 'group', opts.chatName ?? null);
     if (!this.isConnected()) return 'suspended';
 
     let rawParticipants: readonly PersonRef[] | null;
@@ -384,11 +393,11 @@ export class AuthService {
       rawParticipants = meta?.participants ?? null;
       subject = meta?.name?.trim() || null;
     } catch (err) {
-      this.log.warn('auth.metadata_error', { chatId, error: err instanceof Error ? err.message : String(err) });
+      this.log.warn('auth.metadata_error', { chatId, error: err });
       rawParticipants = null;
     }
     if (this.evalGeneration !== gen || !this.isConnected()) return 'suspended';
-    if (subject && subject !== prev.name) this.store.ensureChat(chatId, 'group', subject, now);
+    if (subject && subject !== prev.name) this.store.ensureChat(chatId, 'group', subject);
 
     const { access, others, participantCount, staleRemovedFiltered, staleAddedMerged } = this.evaluateParticipants(
       chatId,
@@ -469,7 +478,7 @@ export class AuthService {
     let staleAddedMerged = 0;
 
     for (const p of raw) {
-      const resolved = this.store.resolve(p, now);
+      const resolved = this.store.resolve(p);
       const keys = this.identityKeys(p, resolved);
       if (keys.some((k) => botIds.has(k))) continue;
       if (removed && keys.some((k) => removed.has(k))) {
@@ -481,7 +490,7 @@ export class AuthService {
     }
 
     for (const p of added) {
-      const resolved = this.store.resolve(p, now);
+      const resolved = this.store.resolve(p);
       const keys = this.identityKeys(p, resolved);
       if (keys.some((k) => botIds.has(k) || seen.has(k) || (removed?.has(k) ?? false))) continue;
       for (const k of keys) seen.add(k);
@@ -495,9 +504,9 @@ export class AuthService {
     return { access: evaluateGroupAccess(others, this.config.authorizers), others, participantCount: others.length, staleRemovedFiltered, staleAddedMerged };
   }
 
-  includesBot(refs: readonly PersonRef[], now = this.clock.now()): boolean {
+  includesBot(refs: readonly PersonRef[]): boolean {
     const botIds = this.wa.getBotIdentity().ids;
-    return botIds.size > 0 && refs.some((ref) => this.identityKeys(ref, this.store.resolve(ref, now)).some((k) => botIds.has(k)));
+    return botIds.size > 0 && refs.some((ref) => this.identityKeys(ref, this.store.resolve(ref)).some((k) => botIds.has(k)));
   }
 
   private identityKeys(ref: PersonRef, resolved: ResolvedIdentity): string[] {
@@ -517,12 +526,12 @@ export class AuthService {
     }
     const expiresAt = now + TRANSIENT_OVERRIDE_TTL_MS;
     for (const ref of refs) {
-      const resolved = this.store.resolve(ref, now);
+      const resolved = this.store.resolve(ref);
       const keys = this.identityKeys(ref, resolved);
       if (action === 'remove') {
         for (const k of keys) state.removed.set(k, expiresAt);
         for (const [personId, entry] of state.added) {
-          if (this.identityKeys(entry.ref, this.store.resolve(entry.ref, now)).some((k) => keys.includes(k))) {
+          if (this.identityKeys(entry.ref, this.store.resolve(entry.ref)).some((k) => keys.includes(k))) {
             state.added.delete(personId);
           }
         }

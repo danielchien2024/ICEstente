@@ -746,7 +746,7 @@ function formatBlockPreview(block: GeneratedDocBlock): string {
     const hdr = block.headers.map((h) => sanitizeXmlText(h)).filter(Boolean).join(' | ');
     return `  [tabela ${block.rows.length} linha(s)${hdr ? `: ${hdr}` : ''}]`;
   }
-  const snippet = sanitizeXmlText(block.text).slice(0, 140);
+  const snippet = sliceUtf16Safe(sanitizeXmlText(block.text), 140);
   return `  - ${snippet}`;
 }
 
@@ -854,7 +854,6 @@ export function buildGeneratedFile(
 interface FinalizedGeneratedReply {
   text: string;
   document?: BuiltGeneratedFile;
-  reason: string | null;
   skipMemoryAction: boolean;
   warning?: { event: 'media.generate_limit_exceeded' | 'media.generate_invalid'; detail: string };
 }
@@ -865,14 +864,10 @@ export function finalizeGeneratedFileReply(
   opts: { lang: Lang; requestedCsv: boolean },
 ): FinalizedGeneratedReply {
   if (out.truncated) {
-    return {
-      text: fileTooLargeToGenerateReply(opts.lang),
-      reason: 'file_truncated',
-      skipMemoryAction: true,
-    };
+    return { text: fileTooLargeToGenerateReply(opts.lang), skipMemoryAction: true };
   }
   if (!out.generatedFile) {
-    return { text: out.text, reason: null, skipMemoryAction: false };
+    return { text: out.text, skipMemoryAction: false };
   }
   const built = buildGeneratedFile(out.generatedFile, {
     lang: opts.lang,
@@ -880,19 +875,17 @@ export function finalizeGeneratedFileReply(
     requestedCsv: opts.requestedCsv,
   });
   if (built.ok) {
-    return { text: built.file.caption, document: built.file, reason: null, skipMemoryAction: false };
+    return { text: built.file.caption, document: built.file, skipMemoryAction: false };
   }
   if (built.reason === 'limit_exceeded') {
     return {
       text: fileTooLargeToGenerateReply(opts.lang),
-      reason: 'file_limit_exceeded',
       skipMemoryAction: true,
       warning: { event: 'media.generate_limit_exceeded', detail: built.detail },
     };
   }
   return {
     text: out.text || errorReply(opts.lang),
-    reason: null,
     skipMemoryAction: false,
     warning: { event: 'media.generate_invalid', detail: built.detail },
   };

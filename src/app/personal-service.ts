@@ -37,13 +37,11 @@ type PersonalCommandOutcome =
   | { status: 'schedule_replied'; responseWaId: string }
   | { status: 'ignored'; reason: string };
 
-type TargetAccessState = 'authorized' | 'revoked' | 'defer';
-
 type SendAndStore = (
   chatId: string,
   text: string,
   authorized: () => Promise<boolean>,
-) => Promise<{ status: 'sent'; id: number | null; waId: string } | { status: 'unauthorized' } | { status: 'send_failed'; error: string }>;
+) => Promise<{ status: 'sent'; id: number | null; waId: string } | { status: 'unauthorized' } | { status: 'send_failed' }>;
 
 interface PersonalServiceDeps {
   store: Store;
@@ -117,7 +115,7 @@ export class PersonalService {
       const sent = await this.wa.sendMessage(chatId, text, replyToWaId ? { replyToWaId } : undefined);
       return { status: 'sent', waId: sent.waId };
     } catch (err) {
-      this.log.warn(`${logPrefix}.send_failed`, { chatId, error: err instanceof Error ? err.message : String(err) });
+      this.log.warn(`${logPrefix}.send_failed`, { chatId, error: err });
       return { status: 'send_failed' };
     }
   }
@@ -241,12 +239,12 @@ export class PersonalService {
       return null;
     }
 
-    if ((await this.checkScheduleTargetAccess(input.owner, target.chatId)) !== 'authorized') {
+    if ((await this.auth.checkScheduleTarget(input.owner, target.chatId)) !== 'authorized') {
       this.log.warn('schedule.ignored', { owner: input.owner, chatId: input.chatId, reason: 'unauthorized' });
       return null;
     }
 
-    const created = this.store.createSchedule(input.owner, target.chatId, input.spec.text, sendAt, now);
+    const created = this.store.createSchedule(input.owner, target.chatId, input.spec.text, sendAt);
     const targetLabel = formatScheduleTarget(target.chatId, target.type, target.name, input.lang);
     const formattedWhen = this.localClock.formatDateTime(created.sendAt);
     this.log.info('schedule.created', {
@@ -311,7 +309,7 @@ export class PersonalService {
 
       let open = this.store.listOpenTasks(owner);
       if (!open.some((t) => isCreatedBeforeLocalNine(this.localClock.parts(t.createdAt), local.date))) {
-        this.store.setKv(kvKey, local.date, now);
+        this.store.setKv(kvKey, local.date);
         continue;
       }
 
@@ -319,7 +317,7 @@ export class PersonalService {
       if (!(await this.auth.isPersonalDirectAuthorized(owner, targetChatId))) continue;
       if (local.weekday === 'Mon') open = this.store.compactTasks(owner);
 
-      const personId = this.store.resolve({ jid: targetChatId }, this.clock.now()).personId;
+      const personId = this.store.resolve({ jid: targetChatId }).personId;
       const lang = resolvePersonalLang({
         profile: this.store.getProfile(personId),
         fallbackText: open.map((t) => t.text).join(' '),
@@ -327,7 +325,7 @@ export class PersonalService {
       });
       const sent = await this.sendDirect('task', targetChatId, formatTaskReminder(open, lang));
       if (sent.status !== 'sent') continue;
-      this.store.setKv(kvKey, local.date, this.clock.now());
+      this.store.setKv(kvKey, local.date);
       this.log.info('task.reminder_sent', {
         owner,
         chatId: targetChatId,
@@ -344,39 +342,37 @@ export class PersonalService {
   private async runDueSchedulesAndCompact(): Promise<void> {
     if (this.isStopping() || !this.auth.isConnected()) return;
 
-    const now = this.clock.now();
     const deferredOwners = new Set<string>();
-    for (const item of this.store.listDueSchedules(now)) {
+    for (const item of this.store.listDueSchedules(this.clock.now())) {
       if (this.isStopping() || !this.auth.isConnected()) return;
-      const access = await this.checkScheduleTargetAccess(item.owner, item.targetChatId);
-      if (access === 'defer') {
-        deferredOwners.add(item.owner);
-        continue;
-      }
-      if (access === 'revoked') {
+      const outcome = await this.enqueueChatTask(item.targetChatId, async () => {
+        if (this.isStopping() || !this.auth.isConnected()) return 'stop' as const;
+        const access = await this.auth.checkScheduleTarget(item.owner, item.targetChatId);
+        if (access === 'defer') return 'defer' as const;
+        if (access === 'revoked') {
+          this.store.deleteSchedule(item.owner, item.id);
+          this.log.info('schedule.discarded', {
+            owner: item.owner,
+            targetChatId: item.targetChatId,
+            scheduleId: item.id,
+            reason: 'access_revoked',
+          });
+          return 'done' as const;
+        }
+        const sent = await this.sendAndStore(item.targetChatId, item.text, async () => this.auth.isConnected());
+        if (sent.status !== 'sent') return 'defer' as const;
         this.store.deleteSchedule(item.owner, item.id);
-        this.log.info('schedule.discarded', {
+        this.log.info('schedule.sent', {
           owner: item.owner,
           targetChatId: item.targetChatId,
           scheduleId: item.id,
-          reason: 'access_revoked',
+          waId: sent.waId,
+          scheduleText: item.text,
         });
-        continue;
-      }
-
-      const sent = await this.sendAndStore(item.targetChatId, item.text, async () => this.auth.isConnected());
-      if (sent.status !== 'sent') {
-        deferredOwners.add(item.owner);
-        continue;
-      }
-      this.store.deleteSchedule(item.owner, item.id);
-      this.log.info('schedule.sent', {
-        owner: item.owner,
-        targetChatId: item.targetChatId,
-        scheduleId: item.id,
-        waId: sent.waId,
-        scheduleText: item.text,
+        return 'done' as const;
       });
+      if (outcome === 'stop') return;
+      if (outcome === 'defer') deferredOwners.add(item.owner);
     }
 
     if (this.isStopping() || !this.auth.isConnected()) return;
@@ -387,29 +383,7 @@ export class PersonalService {
       const kvKey = `schedule_compact_date:${owner}`;
       if (this.store.getKv(kvKey) === local.date) continue;
       this.store.compactSchedules(owner);
-      this.store.setKv(kvKey, local.date, this.clock.now());
+      this.store.setKv(kvKey, local.date);
     }
-  }
-
-  private async checkScheduleTargetAccess(owner: string, targetChatId: string): Promise<TargetAccessState> {
-    if (!this.auth.isConnected()) return 'defer';
-    if (!isGroupJid(targetChatId)) {
-      return (await this.auth.isPersonalDirectAuthorized(owner, targetChatId)) ? 'authorized' : 'revoked';
-    }
-
-    const isAdminOwner = owner === this.auth.adminMemoryScope;
-    const isIceOwner = owner === this.auth.iceMemoryScope;
-    if (!this.config.iceId || (!isAdminOwner && !isIceOwner)) return 'revoked';
-    const existing = this.store.getChat(targetChatId);
-    if (!existing || existing.status === 'left' || existing.status === 'unauthorized') return 'revoked';
-
-    const status = await this.auth.checkGroupForMessage(targetChatId);
-    if (!this.auth.isConnected()) return 'defer';
-    if (status === 'suspended') return 'defer';
-    if (status !== 'active') return 'revoked';
-
-    const hasIce = this.store.hasIcePresence(targetChatId, this.config.iceId);
-    if (isIceOwner) return hasIce ? 'authorized' : 'revoked';
-    return hasIce && this.store.hasAdminPresence(targetChatId) ? 'authorized' : 'revoked';
   }
 }

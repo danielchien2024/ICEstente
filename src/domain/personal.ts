@@ -40,7 +40,6 @@ export interface StoredSchedule {
   targetChatId: string;
   text: string;
   sendAt: number;
-  createdAt: number;
 }
 
 export type PersonalCommand =

@@ -80,10 +80,11 @@ async function createHarness(opts: {
   const llm = new FakeLlm();
   const authHandle = opts.authHandle ?? createSqliteAuthState(':memory:');
   let sock!: FakeSocket;
+  let socketCfg: Parameters<NonNullable<ConstructorParameters<typeof BaileysAdapter>[0]['socketFactory']>>[0] | undefined;
   const wa = new BaileysAdapter({
     config, store, log: sink.logger, clock, authHandle,
     fetchVersion: async () => [2, 3000, 1],
-    socketFactory: () => { sock = new FakeSocket(); opts.setup?.(sock); return sock; },
+    socketFactory: (cfg) => { socketCfg = cfg; sock = new FakeSocket(); opts.setup?.(sock); return sock; },
     ...(opts.mediaDownloader ? { mediaDownloader: opts.mediaDownloader } : {}),
   });
   const engine = new ICEstenteEngine({ store, wa, llm, budget, config, clock, log: sink.logger });
@@ -102,7 +103,7 @@ async function createHarness(opts: {
   sock.emit('connection.update', { connection: 'open' });
   const settle = async () => { await wa.waitForInFlight(); await engine.flushBatches(); await wa.waitForInFlight(); };
   await settle();
-  return { clock, db, store, sink, budget, llm, sock, wa, engine, settle, close: async () => { await wa.stop(); budget.close(); if (!opts.authHandle) authHandle.close(); if (!opts.db) db.close(); } };
+  return { clock, db, store, sink, budget, llm, sock, socketCfg, wa, engine, settle, close: async () => { await wa.stop(); budget.close(); if (!opts.authHandle) authHandle.close(); if (!opts.db) db.close(); } };
 }
 
 describe('WhatsApp adapter (Baileys v7 offline)', () => {
@@ -143,7 +144,7 @@ describe('WhatsApp adapter (Baileys v7 offline)', () => {
   it('enforces history_start_ms cutover, shadow mode, disconnect/loggedOut, group intro, reactions, sendDocument, and streamed media caps', async () => {
     const db = openDatabase(':memory:');
     const start = Date.parse('2026-12-09T15:00:00Z');
-    new Store(db).setKv('history_start_ms', String(start), start);
+    new Store(db).setKv('history_start_ms', String(start));
 
     const g = '1203630900@g.us';
     let aborted = false;
@@ -178,8 +179,16 @@ describe('WhatsApp adapter (Baileys v7 offline)', () => {
       assert.equal(h.sock.sent.length, 1);
       assert.match(h.sock.sent[0]!.text, /\*@ICEstente help\*/);
 
-      // Passive reaction on persisted bot intro with LID enrichment.
+      // Passive reaction on persisted bot intro with LID enrichment + getMessage restricted strictly to own bot messages.
       const introWaId = 'out_1';
+      assert.deepEqual(await h.socketCfg?.getMessage?.({ remoteJid: g, id: introWaId, fromMe: true }), { conversation: h.sock.sent[0]!.text });
+      assert.equal(await h.socketCfg?.getMessage?.({ remoteJid: g, id: introWaId, fromMe: false }), undefined);
+      h.sock.emit('messages.upsert', {
+        type: 'notify',
+        messages: [{ key: { remoteJid: g, id: 'human_1', participant: FRIEND_JID }, messageTimestamp: Math.floor((start + 500) / 1000), message: { conversation: 'segredo humano' } } as unknown as WAMessage],
+      });
+      await h.settle();
+      assert.equal(await h.socketCfg?.getMessage?.({ remoteJid: g, id: 'human_1', fromMe: true }), undefined);
       h.sock.emit('messages.reaction', [{ key: { remoteJid: g, id: introWaId }, reaction: { text: '👍', key: { participant: '500@lid' }, senderTimestampMs: start + 1000 } } as never]);
       await h.settle();
       assert.equal(h.store.listReactions().length, 1);

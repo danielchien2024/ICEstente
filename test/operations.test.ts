@@ -22,7 +22,7 @@ function workspace(t: TestContext) {
 
 async function fixture(dir: string) {
   const db = openDatabase(path.join(dir, 'icestente.db'));
-  new Store(db).ensureChat('test@g.us', 'group', 'Teste', 1000);
+  new Store(db).ensureChat('test@g.us', 'group', 'Teste');
   const session = createSqliteAuthState(path.join(dir, 'wa-session.db'));
   session.state.creds.me = { id: '123@s.whatsapp.net', name: 'Demo' };
   await session.saveCreds();

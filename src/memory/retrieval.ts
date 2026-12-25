@@ -21,7 +21,7 @@ const PT_STOPWORDS = new Set(
     'a o e é de da do das dos em no na nos nas um uma uns umas para pra por com sem que se ele ela eles elas ' +
     'eu tu voce voces nos isso isto esse essa este esta aquele aquela ao aos as os mas ou como mais muito ' +
     'ja nao sim foi ser ter tem sao esta estao vai vou the and sobre qual quais quando onde quem porque ' +
-    'disse falou dizer sobre ontem hoje amanha aqui la tambem entao ate seu sua seus suas meu minha'
+    'disse falou dizer ontem hoje amanha aqui la tambem entao ate seu sua seus suas meu minha'
   ).split(/\s+/),
 );
 
@@ -36,10 +36,23 @@ export function toIndexText(text: string): string {
   return text.replace(HAN_CHAR_G, ' $1 ').replace(/\s+/g, ' ').trim();
 }
 
-/** Extracts candidate search terms from free text (Han runs and meaningful words). */
+/** Extracts candidate search terms (short Han runs, bigrams of long Han runs without stop pairs, and meaningful Latin words). */
 export function extractTerms(text: string): string[] {
   const terms = new Set<string>();
-  for (const run of text.match(HAN_RUN_G) ?? []) terms.add(run);
+  for (const run of text.match(HAN_RUN_G) ?? []) {
+    const chars = [...run];
+    if (chars.length <= 4) {
+      if (chars.length === 1 && ZH_STOPCHARS.has(run)) continue;
+      terms.add(run);
+    } else {
+      for (let i = 0; i < chars.length - 1; i++) {
+        const a = chars[i]!;
+        const b = chars[i + 1]!;
+        if (ZH_STOPCHARS.has(a) && ZH_STOPCHARS.has(b)) continue;
+        terms.add(`${a}${b}`);
+      }
+    }
+  }
   const latinOnly = text.replace(HAN_RUN_G, ' ');
   for (const w of latinOnly.match(WORD_G) ?? []) {
     const f = fold(w);
@@ -65,23 +78,13 @@ function stemLatin(word: string): string {
   return stem;
 }
 
-/** Builds an FTS5 OR query from terms (splitting long Han runs into bigrams). */
+/** Builds an FTS5 OR query directly from extracted terms. */
 export function buildFtsQuery(terms: readonly string[], maxClauses = 40): string | null {
   const clauses = new Set<string>();
   for (const term of terms) {
     for (const run of term.match(HAN_RUN_G) ?? []) {
-      const chars = [...run];
-      if (chars.length <= 4) {
-        if (chars.length === 1 && ZH_STOPCHARS.has(run)) continue;
-        clauses.add(quote(spaced(run)));
-      } else {
-        for (let i = 0; i < chars.length - 1; i++) {
-          const a = chars[i] ?? '';
-          const b = chars[i + 1] ?? '';
-          if (ZH_STOPCHARS.has(a) && ZH_STOPCHARS.has(b)) continue;
-          clauses.add(quote(`${a} ${b}`));
-        }
-      }
+      if ([...run].length === 1 && ZH_STOPCHARS.has(run)) continue;
+      clauses.add(quote(spaced(run)));
     }
     const latin = term.replace(HAN_RUN_G, ' ');
     for (const w of latin.match(WORD_G) ?? []) {
@@ -200,10 +203,7 @@ export function findFocusedDocuments(
   const isReadableDoc = (m: StoredMessage | null | undefined): m is StoredMessage =>
     Boolean(m && m.kind === 'document' && m.mediaStatus !== 'skipped' && readable(m));
 
-  const latestBefore = personalChatIds
-    .map((id) => store.recentBefore(id, triggerId, 1)[0])
-    .filter((m): m is StoredMessage => Boolean(m))
-    .sort((a, b) => b.timestamp - a.timestamp || b.id - a.id)[0];
+  const latestBefore = store.recentBefore(personalChatIds, triggerId, 1)[0];
 
   const directReplyToBot = Boolean(priorReply && targets.some((m) => m.isBot && m.id === priorReply.id));
   const adjacentPriorReply = Boolean(priorReply && latestBefore?.id === priorReply.id);
@@ -311,28 +311,15 @@ export function retrieveContext(store: Store, cfg: Config['retrieval'], input: R
   }
 
   // Protect the latest human update before a large memory or old sources can fill the prompt.
-  const recent: StoredMessage[] = [];
   const recentLimit = history ? cfg.recentMessages : Math.min(cfg.recentMessages, 6);
-  let latestPersonalHuman: StoredMessage | null = null;
-  for (const id of personalChats) {
-    const window = store.recentBefore(id, triggerMessage.id, recentLimit, undefined);
-    const lastHuman = window.findLast((m) => !m.isBot) ?? null;
-    if (
-      lastHuman &&
-      (!latestPersonalHuman ||
-        lastHuman.timestamp > latestPersonalHuman.timestamp ||
-        (lastHuman.timestamp === latestPersonalHuman.timestamp && lastHuman.id > latestPersonalHuman.id))
-    ) {
-      latestPersonalHuman = lastHuman;
-    }
-    recent.push(...window);
-  }
-  add(latestPersonalHuman);
+  const personalRecent = store.recentBefore(personalChats, triggerMessage.id, recentLimit);
+  add(personalRecent.findLast((m) => !m.isBot) ?? null);
+  const relatedRecent: StoredMessage[] = [];
   for (const id of related) {
     if (personalChats.includes(id)) continue;
     const window = store.recentBefore(id, triggerMessage.id, recentLimit, ice?.id);
     add(window.findLast((m) => !m.isBot) ?? null);
-    recent.push(...window);
+    relatedRecent.push(...window);
   }
 
   const originals: StoredMessage[] = [];
@@ -354,8 +341,19 @@ export function retrieveContext(store: Store, cfg: Config['retrieval'], input: R
   if (target) {
     for (const m of store.neighbors(chatId, target.id, history ? 3 : 2)) add(m);
   }
-  recent.sort((a, b) => b.timestamp - a.timestamp || b.id - a.id);
-  for (const m of recent.slice(0, recentLimit)) add(m);
+  const personalNewest = [...personalRecent].reverse();
+  if (relatedRecent.length > 0) {
+    relatedRecent.sort((a, b) => b.timestamp - a.timestamp || b.id - a.id);
+    const personalKeep = ice?.named.length
+      ? Math.min(personalNewest.length, Math.min(6, Math.floor(recentLimit / 3)))
+      : Math.min(personalNewest.length, Math.floor(recentLimit / 2));
+    const relatedCap = Math.max(1, recentLimit - personalKeep);
+    const relatedSlice = relatedRecent.slice(0, relatedCap);
+    for (const m of relatedSlice) add(m);
+    for (const m of personalNewest.slice(0, Math.max(personalKeep, recentLimit - relatedSlice.length))) add(m);
+  } else {
+    for (const m of personalNewest) add(m);
+  }
   for (const hit of hits) add(hit, { fullMedia: true });
   for (const m of originals) add(m);
   // An explicit continuation can also require older originals from the previous reply.

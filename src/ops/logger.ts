@@ -1,6 +1,5 @@
 import type { LogLevel } from '../config.ts';
-import type { Clock, Logger } from '../app/ports.ts';
-import { systemClock } from '../app/ports.ts';
+import { systemClock, type Clock, type Logger } from '../app/ports.ts';
 
 const LEVEL_RANK: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40 };
 const CONTENT_KEYS = new Set([
@@ -28,7 +27,7 @@ export function readStatusCode(err: unknown, depth = 0): number | null {
 }
 
 /** Sanitizes technical errors for structured logs (strips URLs, keys, JIDs, phone numbers, paths, and file names). */
-export function sanitizeError(err: unknown, redactToken?: string | null): { httpStatus?: number; error: string } {
+function sanitizeError(err: unknown, redactToken?: string | null): { httpStatus?: number; error: string } {
   const statusFromObj = readStatusCode(err);
   let raw =
     typeof err === 'string'
@@ -72,8 +71,21 @@ export function createLogger(opts: LoggerOptions): Logger {
     if (LEVEL_RANK[level] < minRank) return;
     const payload: Record<string, unknown> = { ts: new Date(clock.now()).toISOString(), level, event };
     if (data) {
+      const redactToken = typeof data['fileName'] === 'string' ? data['fileName'] : null;
       for (const [k, v] of Object.entries(data)) {
         if (!opts.logMessageContent && CONTENT_KEYS.has(k)) continue;
+        if (k === 'error') {
+          if (opts.logMessageContent) {
+            payload['error'] = v instanceof Error ? v.message : typeof v === 'string' ? v : String(v ?? 'unknown_error');
+          } else {
+            const sanitized = sanitizeError(v, redactToken);
+            if (sanitized.httpStatus !== undefined && payload['httpStatus'] === undefined && data['httpStatus'] === undefined) {
+              payload['httpStatus'] = sanitized.httpStatus;
+            }
+            payload['error'] = sanitized.error;
+          }
+          continue;
+        }
         payload[k] = v;
       }
     }

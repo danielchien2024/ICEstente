@@ -59,8 +59,7 @@ export async function exportState(source: string, destination: string, fresh: bo
     const target = path.join(runtime, name);
     if (fresh && name === 'icestente.db') {
       const db = openDatabase(target);
-      const now = Date.now();
-      try { new Store(db).setKv('history_start_ms', String(now), now); } finally { db.close(); }
+      try { new Store(db).setKv('history_start_ms', String(Date.now())); } finally { db.close(); }
       continue;
     }
     const db = new DatabaseSync(path.join(source, name), { readOnly: true });

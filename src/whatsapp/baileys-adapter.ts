@@ -14,9 +14,17 @@ import makeWASocket, {
   type WAMessageKey,
 } from 'baileys';
 import qrcode from 'qrcode-terminal';
-import type { ParticipantChange } from '../app/auth-service.ts';
-import type { Clock, GroupInfo, Logger, OutboundDocument, WhatsAppPort } from '../app/ports.ts';
-import { MediaTooLargeError, systemClock, toBufferView } from '../app/ports.ts';
+import {
+  MediaTooLargeError,
+  systemClock,
+  toBufferView,
+  type Clock,
+  type GroupInfo,
+  type Logger,
+  type OutboundDocument,
+  type ParticipantChange,
+  type WhatsAppPort,
+} from '../app/ports.ts';
 import type { Config } from '../config.ts';
 import { isGroupJid, normalizeJid, phoneFromJid } from '../domain/identity.ts';
 import type { BotIdentity } from '../domain/interaction.ts';
@@ -39,10 +47,10 @@ type ConnectionPhase = 'idle' | 'connecting' | 'qr' | 'open' | 'reconnecting' | 
 
 interface BaileysEngineHooks {
   onMessage(msg: InboundMessage): Promise<unknown>;
-  onReaction?(reaction: InboundReaction): Promise<unknown>;
+  onReaction(reaction: InboundReaction): Promise<unknown>;
   onCall(call: InboundCall): Promise<unknown>;
   onParticipantsChanged(chatId: string, change?: ParticipantChange): Promise<unknown>;
-  onDisconnect?(): void;
+  onDisconnect(): void;
   onReconnect(): Promise<unknown>;
   registerIdentities(refs: readonly PersonRef[]): void;
   runMaintenance(): Promise<unknown>;
@@ -270,7 +278,7 @@ export class BaileysAdapter implements WhatsAppPort {
       const participants = await this.enrichFromLidMapping(normalizeGroupParticipants(meta.participants ?? []));
       return { ...(name ? { name } : {}), participants };
     } catch (err) {
-      this.log.warn('wa.group_metadata_failed', { chatId, error: err instanceof Error ? err.message : String(err) });
+      this.log.warn('wa.group_metadata_failed', { chatId, error: err });
       return null;
     }
   }
@@ -355,7 +363,7 @@ export class BaileysAdapter implements WhatsAppPort {
       await this.sock.rejectCall(callId, fromJid);
       return true;
     } catch (err) {
-      this.log.warn('wa.reject_call_failed', { callId, error: err instanceof Error ? err.message : String(err) });
+      this.log.warn('wa.reject_call_failed', { callId, error: err });
       return false;
     }
   }
@@ -440,9 +448,9 @@ export class BaileysAdapter implements WhatsAppPort {
         syncFullHistory: false,
         generateHighQualityLinkPreview: false,
         getMessage: async (key: WAMessageKey) => {
-          if (!key.remoteJid || !key.id) return undefined;
+          if (!key.fromMe || !key.remoteJid || !key.id) return undefined;
           const stored = this.store.getMessageByWaId(normalizeJid(key.remoteJid), key.id);
-          return stored?.text ? { conversation: stored.text } : undefined;
+          return stored?.isBot && stored.text ? { conversation: stored.text } : undefined;
         },
       });
 
@@ -464,14 +472,14 @@ export class BaileysAdapter implements WhatsAppPort {
               })
               .catch((err) => {
                 this.pairingRequested = false;
-                this.log.warn('wa.pairing_code_failed', { error: err instanceof Error ? err.message : String(err) });
+                this.log.warn('wa.pairing_code_failed', { error: err });
               }),
           );
         }, 2500);
         this.pairingTimer.unref?.();
       }
     } catch (err) {
-      this.log.error('wa.open_socket_failed', { error: err instanceof Error ? err.message : String(err) });
+      this.log.error('wa.open_socket_failed', { error: err });
       this.scheduleReconnect();
     } finally {
       this.starting = false;
@@ -484,7 +492,7 @@ export class BaileysAdapter implements WhatsAppPort {
       if (this.auth) {
         this.trackTask(
           this.auth.saveCreds().catch((err) => {
-            this.log.error('wa.save_creds_failed', { error: err instanceof Error ? err.message : String(err) });
+            this.log.error('wa.save_creds_failed', { error: err });
           }),
         );
       }
@@ -493,7 +501,7 @@ export class BaileysAdapter implements WhatsAppPort {
     sock.ev.on('connection.update', (update) => {
       this.trackTask(
         this.handleConnectionUpdate(sock, update).catch((err) => {
-          this.log.error('wa.connection_update_failed', { error: err instanceof Error ? err.message : String(err) });
+          this.log.error('wa.connection_update_failed', { error: err });
         }),
       );
     });
@@ -538,6 +546,7 @@ export class BaileysAdapter implements WhatsAppPort {
     });
 
     sock.ev.on('group-participants.update', (ev) => {
+      if (this.stopped || !this.acceptingEvents) return;
       const chatId = normalizeJid(ev.id);
       const changedRefs = normalizeGroupParticipants(ev.participants ?? []);
       if (changedRefs.length > 0) this.hooks?.registerIdentities(changedRefs);
@@ -560,7 +569,7 @@ export class BaileysAdapter implements WhatsAppPort {
               if (action === 'add' && status === 'active') this.triggerDrain();
             })
             .catch((err) => {
-              this.log.error('wa.participants_eval_failed', { chatId, error: err instanceof Error ? err.message : String(err) });
+              this.log.error('wa.participants_eval_failed', { chatId, error: err });
             }),
         );
       }
@@ -573,7 +582,7 @@ export class BaileysAdapter implements WhatsAppPort {
         if (!call) continue;
         this.trackTask(
           this.hooks.onCall(call).catch((err) => {
-            this.log.warn('wa.call_handler_error', { callId: call.callId, error: err instanceof Error ? err.message : String(err) });
+            this.log.warn('wa.call_handler_error', { callId: call.callId, error: err });
           }),
         );
       }
@@ -584,16 +593,16 @@ export class BaileysAdapter implements WhatsAppPort {
       if (type !== 'notify' && type !== 'append') return;
       this.trackTask(
         this.handleMessagesUpsert(messages, type).catch((err) => {
-          this.log.error('wa.messages_upsert_failed', { error: err instanceof Error ? err.message : String(err) });
+          this.log.error('wa.messages_upsert_failed', { error: err });
         }),
       );
     });
 
     sock.ev.on('messages.reaction', (events) => {
-      if (this.stopped || !this.acceptingEvents || !this.hooks?.onReaction) return;
+      if (this.stopped || !this.acceptingEvents || !this.hooks) return;
       this.trackTask(
         this.handleMessagesReaction(events).catch((err) => {
-          this.log.error('wa.messages_reaction_failed', { error: err instanceof Error ? err.message : String(err) });
+          this.log.error('wa.messages_reaction_failed', { error: err });
         }),
       );
     });
@@ -624,7 +633,7 @@ export class BaileysAdapter implements WhatsAppPort {
       try {
         await this.hooks?.onReconnect();
       } catch (err) {
-        this.log.error('wa.on_reconnect_failed', { error: err instanceof Error ? err.message : String(err) });
+        this.log.error('wa.on_reconnect_failed', { error: err });
       }
       if (this.sock === sock && this.phase === 'open' && !this.stopped && this.acceptingEvents) {
         this.triggerDrain();
@@ -638,13 +647,13 @@ export class BaileysAdapter implements WhatsAppPort {
 
       if (this.stopped || !this.acceptingEvents) {
         this.phase = 'stopped';
-        this.hooks?.onDisconnect?.();
+        this.hooks?.onDisconnect();
         return;
       }
 
       if (statusCode === DisconnectReason.loggedOut || statusCode === DisconnectReason.forbidden) {
         this.phase = 'logged_out';
-        this.hooks?.onDisconnect?.();
+        this.hooks?.onDisconnect();
         this.log.error('wa.session_invalid', {
           statusCode,
           hint: 'Session logged out or forbidden. Run with --reset-session to re-pair the dedicated WhatsApp account.',
@@ -653,7 +662,7 @@ export class BaileysAdapter implements WhatsAppPort {
       }
 
       this.phase = 'reconnecting';
-      this.hooks?.onDisconnect?.();
+      this.hooks?.onDisconnect();
       if (statusCode === DisconnectReason.restartRequired) {
         this.reconnectAttempts = 0;
         this.scheduleReconnect(1000);
@@ -721,7 +730,7 @@ export class BaileysAdapter implements WhatsAppPort {
         await this.hooks?.onMessage(normalized);
         if (normalized.kind === 'audio') sawAudio = true;
       } catch (err) {
-        this.log.error('wa.message_error', { error: err instanceof Error ? err.message : String(err) });
+        this.log.error('wa.message_error', { error: err });
       }
     }
 
@@ -750,9 +759,9 @@ export class BaileysAdapter implements WhatsAppPort {
         }
 
         if (this.stopped || !this.acceptingEvents) break;
-        await this.hooks?.onReaction?.(reaction);
+        await this.hooks?.onReaction(reaction);
       } catch (err) {
-        this.log.error('wa.reaction_error', { error: err instanceof Error ? err.message : String(err) });
+        this.log.error('wa.reaction_error', { error: err });
       }
     }
   }
@@ -776,7 +785,7 @@ export class BaileysAdapter implements WhatsAppPort {
       if (this.hooks) {
         this.trackTask(
           this.hooks.runMaintenance().catch((err) => {
-            this.log.error('wa.maintenance_failed', { error: err instanceof Error ? err.message : String(err) });
+            this.log.error('wa.maintenance_failed', { error: err });
           }),
         );
       }
@@ -790,7 +799,7 @@ export class BaileysAdapter implements WhatsAppPort {
     const p = this.hooks
       .drainTranscriptions()
       .catch((err) => {
-        this.log.error('wa.drain_transcriptions_failed', { error: err instanceof Error ? err.message : String(err) });
+        this.log.error('wa.drain_transcriptions_failed', { error: err });
       })
       .finally(() => {
         this.draining = false;

@@ -15,8 +15,16 @@ import {
 import { detectLang, estimateTokens } from '../domain/text.ts';
 import type { InboundMessage, MediaStatus, StoredMessage } from '../domain/types.ts';
 import type { Store } from '../memory/store.ts';
-import { readStatusCode, sanitizeError } from '../ops/logger.ts';
-import { MediaTooLargeError, type Clock, type LlmPort, type Logger, type MediaSelectionCandidate, type WhatsAppPort } from './ports.ts';
+import { readStatusCode } from '../ops/logger.ts';
+import {
+  MediaTooLargeError,
+  type Clock,
+  type ExtractMediaInput,
+  type LlmPort,
+  type Logger,
+  type MediaSelectionCandidate,
+  type WhatsAppPort,
+} from './ports.ts';
 
 const AUDIO_TOKENS_PER_SECOND = 32;
 const AUDIO_RETRY_BACKOFF_MS = [30_000, 90_000] as const;
@@ -218,7 +226,7 @@ export class MediaService {
       payload = msg.mediaRef ? await this.wa.downloadMedia(msg.mediaRef) : null;
     } catch (err) {
       downloadFailed = true;
-      this.log.warn('transcribe.download_error', { messageId: msg.id, ...sanitizeError(err) });
+      this.log.warn('transcribe.download_error', { messageId: msg.id, error: err });
     }
 
     if (!(await this.isChatActive(msg.chatId))) {
@@ -243,7 +251,7 @@ export class MediaService {
     if (cached) {
       this.store.completeAudio(msg.id, cached.text, cached.lang, sha256);
       this.onAudioCompleted(msg);
-      if (!msg.isForwarded && cached.lang !== 'und') this.store.bumpLang(msg.senderId, msg.senderName, cached.lang, this.clock.now());
+      if (!msg.isForwarded && cached.lang !== 'und') this.store.bumpLang(msg.senderId, msg.senderName, cached.lang);
       this.log.info('transcribe.reused_hash', { messageId: msg.id, chatId: msg.chatId, lang: cached.lang });
       return { message: this.store.getMessage(msg.id), status: 'done', reused: true };
     }
@@ -289,7 +297,7 @@ export class MediaService {
       const lang = out.lang === 'und' ? detectLang(out.text) : out.lang;
       this.store.completeAudio(msg.id, out.text, lang, sha256);
       this.onAudioCompleted(msg);
-      if (!msg.isForwarded && lang !== 'und') this.store.bumpLang(msg.senderId, msg.senderName, lang, this.clock.now());
+      if (!msg.isForwarded && lang !== 'und') this.store.bumpLang(msg.senderId, msg.senderName, lang);
       this.log.info('transcribe.done', {
         messageId: msg.id,
         chatId: msg.chatId,
@@ -382,18 +390,6 @@ export class MediaService {
       const item = updated[i]!;
       if (!isMediaAttachmentKind(item.kind)) continue;
       if (item.mediaStatus === 'done' && item.mediaText) continue;
-
-      if (item.mediaStatus === 'skipped') {
-        const check = classifyMediaAttachment(item.kind, item.mediaMime, item.mediaName, item.mediaBytes);
-        if (!check.supported && check.reason === 'too_large') tooLargeMaxMb = check.maxMb ?? 12;
-        else unsupportedCount++;
-        continue;
-      }
-      if (!item.mediaRef) {
-        if (item.mediaStatus === 'failed') failedCount++;
-        else unsupportedCount++;
-        continue;
-      }
 
       const res = await this.ensureExtracted(item.id, work, () => authorizedFor(item));
       if (res.message) updated[i] = res.message;
@@ -548,7 +544,7 @@ export class MediaService {
         requestId: input.requestId,
         chatId: input.chatId,
         reason: step.kind,
-        ...(step.kind === 'llm_error' ? sanitizeError(step.error) : {}),
+        ...(step.kind === 'llm_error' ? { error: step.error } : {}),
       });
       return { status: 'ok', updatedMessages: [], extractedIds: [] };
     }
@@ -636,9 +632,10 @@ export class MediaService {
         kind: msg.kind,
         mimeType: msg.mediaMime,
         bytes: msg.mediaBytes,
+        fileName: msg.mediaName,
         transient: !permanent,
         reason: 'download_error',
-        ...sanitizeError(err, msg.mediaName),
+        error: err,
       });
       return { message: updated, status: 'failed', reason: 'download_error', transient: !permanent };
     }
@@ -682,15 +679,6 @@ export class MediaService {
     }
 
     const sha256 = createHash('sha256').update(bytes).digest('hex');
-    const hashKey = `${msg.kind}:${sha256}`;
-    while (this.byHash.has(hashKey)) {
-      await this.byHash.get(hashKey);
-      if (!(await authorized())) {
-        this.store.releaseMedia(msg.id, 'none');
-        return { message: this.store.getMessage(msg.id), status: 'unauthorized' };
-      }
-    }
-
     const cached = this.store.findMediaByHash(msg.kind, sha256);
     if (cached) {
       this.store.completeAttachment(msg.id, cached.text, sha256, bytes.byteLength);
@@ -705,13 +693,7 @@ export class MediaService {
       return { message: this.store.getMessage(msg.id), status: 'done', reused: true };
     }
 
-    const pending = this.extractAttachmentPayload(msg, bytes, spec, sha256, work, authorized, startedAt);
-    this.byHash.set(hashKey, pending);
-    try {
-      return await pending;
-    } finally {
-      this.byHash.delete(hashKey);
-    }
+    return this.extractAttachmentPayload(msg, bytes, spec, sha256, work, authorized, startedAt);
   }
 
   private async extractAttachmentPayload(
@@ -724,6 +706,9 @@ export class MediaService {
     startedAt: number,
   ): Promise<MediaAttemptResult> {
     const kind = msg.kind as 'image' | 'document';
+    let estInput: number;
+    let extractInput: ExtractMediaInput;
+    let inputTruncated = false;
 
     if (spec.delivery === 'text') {
       const decoded = decodeTextMedia(bytes);
@@ -749,43 +734,33 @@ export class MediaService {
         );
         return { message: this.store.getMessage(msg.id), status: 'done' };
       }
-
-      const estInput = 400 + estimateTokens(decoded.text);
-      const step = await callPaid(
-        this.budget,
-        this.clock,
-        authorized,
-        work,
-        {
-          task: 'extract_media',
-          model: GEMINI_MEDIA_MODEL,
-          passive: false,
-          estimate: { inputTokens: estInput, outputTokens: EXTRACT_MAX_OUTPUT_TOKENS },
-          ref: `media:${msg.id}`,
+      estInput = 400 + estimateTokens(decoded.text);
+      inputTruncated = decoded.truncated;
+      extractInput = {
+        kind,
+        mimeType: spec.mimeType,
+        textContent: decoded.text,
+        textTruncated: decoded.truncated,
+        textStats: {
+          keptLines: decoded.keptLines,
+          totalLines: decoded.totalLines,
+          keptChars: decoded.keptChars,
+          totalChars: decoded.totalChars,
         },
-        () =>
-          this.llm.extractMedia({
-            kind,
-            mimeType: spec.mimeType,
-            textContent: decoded.text,
-            textTruncated: decoded.truncated,
-            textStats: {
-              keptLines: decoded.keptLines,
-              totalLines: decoded.totalLines,
-              keptChars: decoded.keptChars,
-              totalChars: decoded.totalChars,
-            },
-            model: GEMINI_MEDIA_MODEL,
-            maxOutputTokens: EXTRACT_MAX_OUTPUT_TOKENS,
-          }),
-      );
-      return this.finishPaidExtract(msg, spec.mimeType, bytes.byteLength, sha256, startedAt, step, decoded.truncated);
+        model: GEMINI_MEDIA_MODEL,
+        maxOutputTokens: EXTRACT_MAX_OUTPUT_TOKENS,
+      };
+    } else {
+      estInput = kind === 'image' ? 1400 : Math.max(1500, Math.min(30_000, Math.ceil(bytes.byteLength / 300)));
+      extractInput = {
+        kind,
+        mimeType: spec.mimeType,
+        data: bytes,
+        model: GEMINI_MEDIA_MODEL,
+        maxOutputTokens: EXTRACT_MAX_OUTPUT_TOKENS,
+      };
     }
 
-    const estInput =
-      kind === 'image'
-        ? 1400
-        : Math.max(1500, Math.min(30_000, Math.ceil(bytes.byteLength / 300)));
     const step = await callPaid(
       this.budget,
       this.clock,
@@ -798,16 +773,9 @@ export class MediaService {
         estimate: { inputTokens: estInput, outputTokens: EXTRACT_MAX_OUTPUT_TOKENS },
         ref: `media:${msg.id}`,
       },
-      () =>
-        this.llm.extractMedia({
-          kind,
-          mimeType: spec.mimeType,
-          data: bytes,
-          model: GEMINI_MEDIA_MODEL,
-          maxOutputTokens: EXTRACT_MAX_OUTPUT_TOKENS,
-        }),
+      () => this.llm.extractMedia(extractInput),
     );
-    return this.finishPaidExtract(msg, spec.mimeType, bytes.byteLength, sha256, startedAt, step);
+    return this.finishPaidExtract(msg, spec.mimeType, bytes.byteLength, sha256, startedAt, step, inputTruncated);
   }
 
   private finishPaidExtract(
@@ -859,10 +827,11 @@ export class MediaService {
       kind: msg.kind,
       mimeType,
       bytes: byteLength,
+      fileName: msg.mediaName,
       transient: !permanent,
       possiblyBilled: step.possiblyBilled,
       reason: 'llm_error',
-      ...sanitizeError(step.error, msg.mediaName),
+      error: step.error,
     });
     return { message: updated, status: 'failed', reason: 'llm_error', transient: !permanent };
   }

@@ -6,7 +6,6 @@ import {
   finalizeGeneratedFileReply,
   type BuiltGeneratedFile,
 } from '../domain/file-gen.ts';
-import { refIds } from '../domain/identity.ts';
 import {
   audioUnavailableReply,
   budgetExceededReply,
@@ -38,11 +37,11 @@ import type {
 import { transaction } from '../memory/database.ts';
 import { extractTerms, findFocusedDocuments, mergeFullMedia, retrieveContext } from '../memory/retrieval.ts';
 import { isPersonalMemoryScope, type ChatStatus, type RequestStatus, type Store } from '../memory/store.ts';
-import { AuthService, type AccessScope, type ParticipantChange } from './auth-service.ts';
+import { AuthService, type AccessScope } from './auth-service.ts';
 import { initialMediaMeta, MediaService } from './media-service.ts';
 import { MemoryWorker } from './memory-worker.ts';
 import { PersonalService } from './personal-service.ts';
-import type { Clock, LlmPort, Logger, RespondOutput, WhatsAppPort } from './ports.ts';
+import type { Clock, LlmPort, Logger, ParticipantChange, RespondOutput, WhatsAppPort } from './ports.ts';
 
 type MessageOutcome =
   | { status: 'ignored'; reason: string }
@@ -77,6 +76,8 @@ const MAX_BATCH_WAIT_MS = 12_000;
 const MAX_CONCURRENT_REQUESTS = 3;
 const FOLLOW_UP_WINDOW_MS = 5 * 60_000;
 const SILENT_CONSOLIDATE_THRESHOLD = 30;
+const WORD_EDGE_START = /^[\p{Script=Latin}\p{N}_]/u;
+const WORD_EDGE_END = /[\p{Script=Latin}\p{N}_]$/u;
 
 type MemoryAction =
   | { mode: 'activate'; scope: string; extraIds: readonly number[] }
@@ -184,7 +185,7 @@ export class ICEstenteEngine {
     this.auth.onDisconnect();
     const staleReservationsSettled = this.budget.reconcileStale(now);
     const recoveredMedia = this.store.recoverStaleMedia(this.config.audio.mode === 'eager' ? 'pending' : 'none');
-    const staleRequestsExpired = this.store.expirePendingRequests(now, 'interrupted_on_restart');
+    const staleRequestsExpired = this.store.expirePendingRequests();
     const report: RecoveryReport = {
       staleReservationsSettled,
       staleTranscriptsRequeued: recoveredMedia.audio,
@@ -203,7 +204,7 @@ export class ICEstenteEngine {
       this.log.info('call.handled', { callId: call.callId, isGroup: call.isGroup, isVideo: call.isVideo, rejected });
       return rejected;
     } catch (err) {
-      this.log.warn('call.reject_failed', { callId: call.callId, error: err instanceof Error ? err.message : String(err) });
+      this.log.warn('call.reject_failed', { callId: call.callId, error: err });
       return false;
     }
   }
@@ -226,15 +227,12 @@ export class ICEstenteEngine {
     }
 
     const now = this.clock.now();
-    if (this.auth.includesBot([reaction.sender], now)) return { status: 'ignored', reason: 'from_me' };
-    const resolved = this.store.resolve(reaction.sender, now);
-    const ids = refIds(reaction.sender);
-    const aliases = [resolved.jid, ...(ids.lid ? [ids.lid] : [])];
+    if (this.auth.includesBot([reaction.sender])) return { status: 'ignored', reason: 'from_me' };
     const role = this.auth.participantRole(reaction.sender);
     const emoji = normalizeFeedbackEmoji(reaction.emoji);
 
     if (!emoji) {
-      const removed = this.store.deleteReaction(target.id, resolved.personId, aliases, resolved.phone);
+      const removed = this.store.deleteReaction(target.id, reaction.sender);
       if (removed) {
         this.log.info('reaction.removed', { chatId: reaction.chatId, messageId: target.id, participantRole: role });
         return { status: 'removed', messageId: target.id };
@@ -245,19 +243,15 @@ export class ICEstenteEngine {
     const req = this.store.requestByResponseMessage(target.id);
     const requestId = req?.id ?? null;
     const timestamp = reaction.timestamp || now;
-    this.store.upsertReaction(
-      {
-        chatId: reaction.chatId,
-        messageId: target.id,
-        requestId,
-        participantId: resolved.personId,
-        participantRole: role,
-        emoji,
-        timestamp,
-      },
-      aliases,
-      resolved.phone,
-    );
+    this.store.upsertReaction({
+      chatId: reaction.chatId,
+      messageId: target.id,
+      requestId,
+      sender: reaction.sender,
+      participantRole: role,
+      emoji,
+      timestamp,
+    });
     this.log.info('reaction.recorded', {
       chatId: reaction.chatId,
       messageId: target.id,
@@ -336,7 +330,7 @@ export class ICEstenteEngine {
       const check = this.auth.checkDirectSender(msg.sender);
       if (!check.authorized) return { status: 'ignored', reason: 'unauthorized_dm' };
       senderId = check.identity.personId;
-      this.store.ensureChat(msg.chatId, 'direct', msg.chatName ?? msg.senderName ?? null, now);
+      this.store.ensureChat(msg.chatId, 'direct', msg.chatName ?? msg.senderName ?? null);
       this.store.setChatStatus(msg.chatId, 'active', null, now);
       const personalOutcome = await this.personal.tryHandleDirectMessage(msg, senderId, now, () => {
         if (this.pendingBatches.has(msg.chatId)) void this.flushChatBatch(msg.chatId);
@@ -345,10 +339,10 @@ export class ICEstenteEngine {
     } else {
       const status = await this.auth.checkGroupForMessage(msg.chatId, msg.chatName, msg.offline ? undefined : msg.timestamp);
       if (status !== 'active') return { status: 'ignored', reason: `group_${status}` };
-      senderId = this.store.resolve(msg.sender, now).personId;
+      senderId = this.store.resolve(msg.sender).personId;
     }
 
-    if (msg.quoted?.sender) this.store.resolve(msg.quoted.sender, now);
+    if (msg.quoted?.sender) this.store.resolve(msg.quoted.sender);
 
     const interaction = msg.offline
       ? ({ type: 'none' } as const)
@@ -392,7 +386,7 @@ export class ICEstenteEngine {
 
     if (!inserted.inserted) return { status: 'duplicate', messageId: inserted.id };
     if (!msg.isForwarded && lang !== 'und' && interaction.type !== 'help' && !(interaction.type === 'request' && interaction.instruction === '')) {
-      this.store.bumpLang(senderId, msg.senderName ?? null, lang, now);
+      this.store.bumpLang(senderId, msg.senderName ?? null, lang);
     }
 
     if (interaction.type === 'none') {
@@ -429,16 +423,7 @@ export class ICEstenteEngine {
       if (this.pendingBatches.has(msg.chatId)) void this.flushChatBatch(msg.chatId);
     }
 
-    const req = this.store.insertRequest(
-      {
-        chatId: msg.chatId,
-        triggerMessageId: inserted.id,
-        requesterId: senderId,
-        intent: interaction.intent,
-        targetKind: interaction.target.kind,
-      },
-      now,
-    );
+    const req = this.store.insertRequest(inserted.id);
     if (!req.inserted) return { status: 'duplicate', messageId: inserted.id };
 
     return this.enqueueChatTask(msg.chatId, () =>
@@ -509,7 +494,7 @@ export class ICEstenteEngine {
     if (batch.timer) clearTimeout(batch.timer);
 
     return this.enqueueChatTask(chatId, () => this.runForwardBatch(batch)).catch((err) => {
-      this.log.error('batch.flush_failed', { chatId, error: err instanceof Error ? err.message : String(err) });
+      this.log.error('batch.flush_failed', { chatId, error: err });
       return null;
     });
   }
@@ -517,19 +502,9 @@ export class ICEstenteEngine {
   private async runForwardBatch(batch: PendingForwardBatch): Promise<MessageOutcome> {
     if (!(await this.auth.isChatAuthorized(batch.chatId))) return { status: 'ignored', reason: this.unauthorizedReason() };
 
-    const now = this.clock.now();
     const triggerId = batch.messageIds[batch.messageIds.length - 1]!;
     const intent: Intent = batch.messageIds.length === 1 && batch.lastMsg.kind === 'text' ? 'translate' : 'explain';
-    const req = this.store.insertRequest(
-      {
-        chatId: batch.chatId,
-        triggerMessageId: triggerId,
-        requesterId: batch.senderId,
-        intent,
-        targetKind: batch.messageIds.length > 1 ? 'batch' : 'self',
-      },
-      now,
-    );
+    const req = this.store.insertRequest(triggerId);
     if (!req.inserted) return { status: 'duplicate', messageId: triggerId };
 
     this.log.debug('batch.flushed', { chatId: batch.chatId, requestId: req.id, intent, count: batch.messageIds.length });
@@ -550,9 +525,9 @@ export class ICEstenteEngine {
       return await this.runRequest(input);
     } catch (err) {
       const reason = err instanceof Error ? err.message : 'unexpected_error';
-      this.log.error('request.unexpected_error', { requestId: input.requestId, chatId: input.msg.chatId, error: reason });
+      this.log.error('request.unexpected_error', { requestId: input.requestId, chatId: input.msg.chatId, error: err });
       if (this.store.getRequest(input.requestId)?.status === 'pending') {
-        this.store.finishRequest(input.requestId, { status: 'failed', reason }, this.clock.now());
+        this.store.finishRequest(input.requestId, { status: 'failed' });
       }
       return { status: 'failed', requestId: input.requestId, reason };
     }
@@ -564,9 +539,9 @@ export class ICEstenteEngine {
     const finish = (
       status: Extract<RequestStatus, 'denied' | 'failed'>,
       reason: string,
-      extra: { targetMessageId?: number | null; responseLang?: Lang; responseMessageId?: number | null; sources?: number[]; model?: string } = {},
+      extra: { targetMessageId?: number | null; responseMessageId?: number | null; sources?: number[] } = {},
     ): MessageOutcome => {
-      this.store.finishRequest(requestId, { status, reason, costMicros: work.costMicros, ...extra }, this.clock.now());
+      this.store.finishRequest(requestId, { status, ...extra });
       return { status, requestId, reason };
     };
 
@@ -607,7 +582,7 @@ export class ICEstenteEngine {
     if (audioPrep.budgetDenied) {
       const responseLang = resolveResponseLang({ intent, instruction, chatType: msg.chatType, dmLang, requesterProfile: this.store.getProfile(senderId), targetLang: null });
       await this.maybeSendBudgetNotice(msg.chatId, responseLang, audioPrep.budgetDenied, msg.messageId);
-      return finish('denied', audioPrep.budgetDenied, { targetMessageId: audioPrep.targetId, responseLang });
+      return finish('denied', audioPrep.budgetDenied, { targetMessageId: audioPrep.targetId });
     }
 
     const transcribedTrigger = targets.find((m) => m.id === triggerId) ?? (triggerMessage.kind === 'audio' ? triggerMessage : null);
@@ -626,7 +601,7 @@ export class ICEstenteEngine {
     if (directMedia.budgetDenied) {
       const responseLang = resolveResponseLang({ intent: effectiveIntent, instruction: queryText, chatType: msg.chatType, dmLang, requesterProfile: this.store.getProfile(senderId), targetLang: null });
       await this.maybeSendBudgetNotice(msg.chatId, responseLang, directMedia.budgetDenied, msg.messageId);
-      return finish('denied', directMedia.budgetDenied, { targetMessageId: targets[0]?.id ?? null, responseLang });
+      return finish('denied', directMedia.budgetDenied, { targetMessageId: targets[0]?.id ?? null });
     }
 
     // 4. Resolve readable cross-chat groups, prior follow-up reply, and response language.
@@ -634,10 +609,18 @@ export class ICEstenteEngine {
     const personalChatIds = accessScope === 'admin' && !localOnly ? this.auth.adminDirectChatIds(msg.chatId) : [msg.chatId];
     const eligible = !localOnly ? await this.auth.accessibleGroups(accessScope) : [];
     const question = fold(queryText);
-    const named = eligible.filter(({ name }) => name &&
-      new RegExp(String.raw`(?<!\p{ID_Continue})${RegExp.escape(fold(name))}(?!\p{ID_Continue})`, 'u').test(question));
-    const groups = new Map((named.length === 1 ? named : eligible).map((g) => [g.id, g.name ?? 'grupo sem nome']));
-    const readable = this.auth.evidence(msg.chatId, accessScope, groups);
+    const named = eligible.filter(({ name }) => {
+      if (!name) return false;
+      const f = fold(name);
+      const left = WORD_EDGE_START.test(f) ? String.raw`(?<![\p{Script=Latin}\p{N}_])` : '';
+      const right = WORD_EDGE_END.test(f) ? String.raw`(?![\p{Script=Latin}\p{N}_])` : '';
+      return new RegExp(`${left}${RegExp.escape(f)}${right}`, 'u').test(question);
+    });
+    const eligibleGroups = new Map(eligible.map((g) => [g.id, g.name ?? 'grupo sem nome']));
+    const searchGroups = named.length === 1
+      ? new Map(named.map((g) => [g.id, g.name ?? 'grupo sem nome']))
+      : eligibleGroups;
+    const readable = this.auth.evidence(msg.chatId, accessScope, eligibleGroups);
 
     targets = targets.filter(readable).map((m) => this.auth.contextMessage(m));
     const targetUnavailable = (targetRef.kind === 'quoted' || targetRef.kind === 'previous') && !targets.some((m) => m.id === single?.id);
@@ -647,13 +630,9 @@ export class ICEstenteEngine {
       (effectiveIntent === 'explain' && !queryText && targetRef.kind === 'previous'));
     const priorWindowLimit = effectiveIntent === 'ask' ? 2 : 1;
     const priorReply = implicit
-      ? (personalChatIds.length > 1
-          ? personalChatIds
-              .flatMap((id) => this.store.recentBefore(id, triggerId, priorWindowLimit))
-              .sort((a, b) => a.timestamp - b.timestamp || a.id - b.id)
-              .slice(-priorWindowLimit)
-          : this.store.recentBefore(msg.chatId, triggerId, priorWindowLimit)
-        ).findLast((m) => m.isBot && triggerMessage.timestamp - m.timestamp <= FOLLOW_UP_WINDOW_MS && readable(m))
+      ? this.store
+          .recentBefore(personalChatIds, triggerId, priorWindowLimit)
+          .findLast((m) => m.isBot && triggerMessage.timestamp - m.timestamp <= FOLLOW_UP_WINDOW_MS && readable(m))
       : targets.find((m) => m.isBot);
 
     const primaryTarget = targets[0] ?? null;
@@ -687,7 +666,7 @@ export class ICEstenteEngine {
     const ctx = retrieveContext(this.store, this.config.retrieval, {
       triggerMessage, intent: effectiveIntent, targets, priorReply, notes, terms: extractTerms(queryText), readable,
       personalChatIds,
-      ice: privatePersonal && this.config.iceId ? { id: this.config.iceId, groups, named: named.map((g) => g.id) } : undefined,
+      ice: privatePersonal && this.config.iceId ? { id: this.config.iceId, groups: searchGroups, named: named.map((g) => g.id) } : undefined,
     });
 
     let contextualExtractedDocs = false;
@@ -699,26 +678,26 @@ export class ICEstenteEngine {
         requestTimestamp: triggerMessage.timestamp,
         query: queryText,
         context: ctx.messages,
-        groupNames: Object.fromEntries(groups),
-        candidateChatIds: privatePersonal ? [...personalChatIds, ...groups.keys()] : [msg.chatId],
+        groupNames: Object.fromEntries(searchGroups),
+        candidateChatIds: privatePersonal ? [...personalChatIds, ...searchGroups.keys()] : [msg.chatId],
         iceAudience: privatePersonal && this.config.iceId ? { localChatIds: personalChatIds, iceId: this.config.iceId } : undefined,
         readable,
         formatSender: (m) => {
           const cm = this.auth.contextMessage(m);
           return cm.senderName || (cm.isBot ? this.config.botName : cm.senderId);
         },
-        authorizedForIds: (ids) => this.auth.canUseSources(msg.chatId, accessScope, groups, ids),
+        authorizedForIds: (ids) => this.auth.canUseSources(msg.chatId, accessScope, eligibleGroups, ids),
         work,
       });
       if (contextual.status === 'unauthorized') {
-        return finish('denied', this.unauthorizedReason(), { targetMessageId: primaryTarget?.id ?? null, responseLang });
+        return finish('denied', this.unauthorizedReason(), { targetMessageId: primaryTarget?.id ?? null });
       }
       if (contextual.status === 'budget_denied' && contextual.budgetReason) {
         await this.maybeSendBudgetNotice(msg.chatId, responseLang, contextual.budgetReason, msg.messageId);
-        return finish('denied', contextual.budgetReason, { targetMessageId: primaryTarget?.id ?? null, responseLang });
+        return finish('denied', contextual.budgetReason, { targetMessageId: primaryTarget?.id ?? null });
       }
       if (contextual.updatedMessages.length > 0) {
-        mergeFullMedia(ctx, contextual.updatedMessages, groups, contextual.extractedIds);
+        mergeFullMedia(ctx, contextual.updatedMessages, eligibleGroups, contextual.extractedIds);
         contextualExtractedDocs = contextual.updatedMessages.some((m) => m.kind === 'document' && m.mediaStatus === 'done');
         for (const id of contextual.extractedIds) extractedIds.push(id);
       }
@@ -734,11 +713,11 @@ export class ICEstenteEngine {
         : { active: false, requestedCsv: false };
     if (fileIntent.active) {
       const fullFocused = focusedDocs.filter((d) => !d.isBot && Boolean(d.mediaText));
-      if (fullFocused.length > 0) mergeFullMedia(ctx, fullFocused, groups, fullFocused.map((d) => d.id));
+      if (fullFocused.length > 0) mergeFullMedia(ctx, fullFocused, eligibleGroups, fullFocused.map((d) => d.id));
     }
 
     // 7. Project context (keeping audio integral, summarizing non-promoted human attachments) and invoke Gemini.
-    const evidenceAuthorized = () => this.auth.canUseSources(msg.chatId, accessScope, groups, ctx.sourceIds);
+    const evidenceAuthorized = () => this.auth.canUseSources(msg.chatId, accessScope, eligibleGroups, ctx.sourceIds);
     const context = ctx.messages.map((m) => {
       const projected = this.auth.contextMessage(m);
       if (!projected.isBot && isMediaAttachmentKind(projected.kind) && projected.mediaText && !ctx.fullMediaIds.has(projected.id)) {
@@ -774,7 +753,7 @@ export class ICEstenteEngine {
       checkMemory, allowFile: fileIntent.active, evidenceAuthorized, work,
     });
     if (!gen.ok) {
-      const meta = { targetMessageId: primaryTarget?.id ?? null, responseLang, sources: ctx.sourceIds, model: GEMINI_MODEL };
+      const meta = { targetMessageId: primaryTarget?.id ?? null, sources: ctx.sourceIds };
       if (gen.kind === 'budget_denied') await this.maybeSendBudgetNotice(msg.chatId, responseLang, gen.reason, msg.messageId);
       if (gen.kind === 'llm_failed') await this.sendAndStoreReply(msg.chatId, errorReply(responseLang), msg.messageId);
       return finish(gen.status, gen.reason, meta);
@@ -786,7 +765,6 @@ export class ICEstenteEngine {
       ? finalizeGeneratedFileReply(finalOut, { lang: responseLang, requestedCsv: fileIntent.requestedCsv })
       : {
           text: finalOut.truncated ? `${finalOut.text}${truncatedNotice(responseLang)}` : finalOut.text,
-          reason: finalOut.truncated ? 'truncated' : null,
           skipMemoryAction: false,
         };
     if (resolved.warning) {
@@ -830,9 +808,7 @@ export class ICEstenteEngine {
         ...reply, evidenceAuthorized, memoryAction,
         text: resolved.text,
         document: resolved.document,
-        reason: resolved.reason,
         sources: ctx.sourceIds,
-        model: GEMINI_MODEL,
         costMicros: work.costMicros,
       });
     } catch (err) {
@@ -911,7 +887,7 @@ export class ICEstenteEngine {
     triggerAudioSkipped: boolean;
     triggerAudioFailed: boolean;
     costMicros: number;
-    finish: (status: 'denied' | 'failed', reason: string, extra?: { targetMessageId?: number | null; responseLang?: Lang; responseMessageId?: number | null }) => MessageOutcome;
+    finish: (status: 'denied' | 'failed', reason: string, extra?: { targetMessageId?: number | null; responseMessageId?: number | null }) => MessageOutcome;
   }): Promise<MessageOutcome | null> {
     const { reply, triggerId, targets, queryText, costMicros, finish } = input;
     const { chatId, replyToWaId, responseLang, targetMessageId } = reply;
@@ -924,7 +900,6 @@ export class ICEstenteEngine {
       return this.finishWithReply({
         ...reply,
         text: mediaTooLargeReply(responseLang, input.tooLargeMaxMb),
-        reason: 'media_too_large',
         sources: targets.map((t) => t.id),
         costMicros,
       });
@@ -934,7 +909,6 @@ export class ICEstenteEngine {
       return this.finishWithReply({
         ...reply,
         text: unsupportedMediaReply(responseLang),
-        reason: 'unsupported_media',
         sources: targets.map((t) => t.id),
         costMicros,
       });
@@ -942,8 +916,8 @@ export class ICEstenteEngine {
 
     if (targets.length > 0 && input.failedMediaCount > 0 && targets.every((t) => isMediaAttachmentKind(t.kind) && !t.mediaText)) {
       const sent = await this.sendAndStoreReply(chatId, mediaUnavailableReply(responseLang, targets.some((t) => t.kind === 'document')), replyToWaId);
-      if (sent.status === 'unauthorized') return finish('denied', this.unauthorizedReason(), { targetMessageId, responseLang });
-      return finish('failed', 'media_extract_failed', { targetMessageId, responseLang, responseMessageId: sent.status === 'sent' ? sent.id : null });
+      if (sent.status === 'unauthorized') return finish('denied', this.unauthorizedReason(), { targetMessageId });
+      return finish('failed', 'media_extract_failed', { targetMessageId, responseMessageId: sent.status === 'sent' ? sent.id : null });
     }
 
     if (input.triggerAudioSkipped || (targets.length > 0 && input.skippedAudioCount === targets.length)) {
@@ -951,7 +925,6 @@ export class ICEstenteEngine {
       return this.finishWithReply({
         ...reply,
         text: audioUnavailableReply(responseLang, skipReason),
-        reason: `audio_${skipReason}`,
         sources: targets.length ? targets.map((t) => t.id) : [triggerId],
         costMicros,
       });
@@ -962,8 +935,8 @@ export class ICEstenteEngine {
       (input.triggerAudioFailed || (queryText === '' && targets.length > 0 && targets.every((t) => t.kind === 'audio' && !t.mediaText)))
     ) {
       const sent = await this.sendAndStoreReply(chatId, audioUnavailableReply(responseLang, 'unavailable'), replyToWaId);
-      if (sent.status === 'unauthorized') return finish('denied', this.unauthorizedReason(), { targetMessageId, responseLang });
-      return finish('failed', 'audio_transcribe_failed', { targetMessageId, responseLang, responseMessageId: sent.status === 'sent' ? sent.id : null });
+      if (sent.status === 'unauthorized') return finish('denied', this.unauthorizedReason(), { targetMessageId });
+      return finish('failed', 'audio_transcribe_failed', { targetMessageId, responseMessageId: sent.status === 'sent' ? sent.id : null });
     }
 
     return null;
@@ -1076,29 +1049,21 @@ export class ICEstenteEngine {
     replyToWaId: string;
     text: string;
     document?: BuiltGeneratedFile;
-    reason: string | null;
     targetMessageId: number | null;
     responseLang: Lang;
     sources: number[];
-    model?: string;
     costMicros: number;
   }): Promise<MessageOutcome> {
     const sent = await this.sendAndStoreReply(input.chatId, input.text, input.replyToWaId, input.evidenceAuthorized, input.document);
-    const base = {
-      targetMessageId: input.targetMessageId,
-      responseLang: input.responseLang,
-      sources: input.sources,
-      model: input.model ?? null,
-      costMicros: input.costMicros,
-    };
+    const base = { targetMessageId: input.targetMessageId, sources: input.sources };
     if (sent.status !== 'sent') {
       const status = sent.status === 'unauthorized' ? 'denied' : 'failed';
       const reason = sent.status === 'unauthorized' ? this.unauthorizedReason() : 'send_failed';
-      this.store.finishRequest(input.requestId, { status, reason, ...base }, this.clock.now());
+      this.store.finishRequest(input.requestId, { status, ...base });
       return { status, requestId: input.requestId, reason };
     }
     transaction(this.store.db, () => {
-      this.store.finishRequest(input.requestId, { status: 'done', reason: input.reason, responseMessageId: sent.id, ...base }, this.clock.now());
+      this.store.finishRequest(input.requestId, { status: 'done', responseMessageId: sent.id, ...base });
       if (input.memoryAction?.mode === 'activate') {
         this.store.activateMemory(
           input.memoryAction.scope,
@@ -1126,7 +1091,7 @@ export class ICEstenteEngine {
     if (!msg.quoted?.text) return null;
     if (msg.chatType === 'group') return msg.quoted.text;
     if (intent === 'continue' || !msg.quoted.sender) return null;
-    const sender = this.store.resolve(msg.quoted.sender, this.clock.now());
+    const sender = this.store.resolve(msg.quoted.sender);
     const bot = this.wa.getBotIdentity().ids;
     return bot.has(sender.jid) || bot.has(sender.personId) ? null : msg.quoted.text;
   }
@@ -1145,7 +1110,7 @@ export class ICEstenteEngine {
     replyToWaId?: string,
     authorized = () => this.auth.isChatAuthorized(chatId),
     document?: BuiltGeneratedFile,
-  ): Promise<{ status: 'sent'; id: number | null; waId: string } | { status: 'unauthorized' } | { status: 'send_failed'; error: string }> {
+  ): Promise<{ status: 'sent'; id: number | null; waId: string } | { status: 'unauthorized' } | { status: 'send_failed' }> {
     if (!(await authorized())) return { status: 'unauthorized' };
     let sent: { waId: string; suppressed?: boolean };
     try {
@@ -1162,9 +1127,8 @@ export class ICEstenteEngine {
           )
         : await this.wa.sendMessage(chatId, text, replyToWaId ? { replyToWaId } : undefined);
     } catch (err) {
-      const error = err instanceof Error ? err.message : String(err);
-      this.log.warn('request.send_failed', { chatId, error });
-      return { status: 'send_failed', error };
+      this.log.warn('request.send_failed', { chatId, error: err });
+      return { status: 'send_failed' };
     }
     if (sent.suppressed) return { status: 'sent', id: null, waId: sent.waId };
 
@@ -1202,6 +1166,6 @@ export class ICEstenteEngine {
     const key = `budget_notice:${chatId}:${reason}:${period}`;
     if (this.store.getKv(key) !== null) return;
     const sent = await this.sendAndStoreReply(chatId, budgetExceededReply(lang), replyToWaId);
-    if (sent.status === 'sent') this.store.setKvOnce(key, '1', this.clock.now());
+    if (sent.status === 'sent') this.store.setKvOnce(key, '1');
   }
 }

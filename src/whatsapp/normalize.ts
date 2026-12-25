@@ -103,18 +103,22 @@ export function extractIdentityRefsFromKey(key: WAMessageKey): PersonRef[] {
   return out;
 }
 
+function toNonNegativeNumber(raw: unknown): number | undefined {
+  let n: number;
+  if (typeof raw === 'number') n = raw;
+  else if (typeof raw === 'bigint') n = Number(raw);
+  else if (raw && typeof raw === 'object' && 'toNumber' in raw && typeof (raw as { toNumber: unknown }).toNumber === 'function') {
+    n = (raw as { toNumber: () => number }).toNumber();
+  } else {
+    return undefined;
+  }
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
 function toTimestampMs(raw: WAMessage['messageTimestamp'], fallbackMs: number): number {
-  if (raw === null || raw === undefined) return fallbackMs;
-  if (typeof raw === 'number' && Number.isFinite(raw)) return raw > 1e12 ? raw : raw * 1000;
-  if (typeof raw === 'bigint') {
-    const n = Number(raw);
-    return n > 1e12 ? n : n * 1000;
-  }
-  if (typeof raw === 'object' && 'toNumber' in raw && typeof raw.toNumber === 'function') {
-    const n = raw.toNumber();
-    return n > 1e12 ? n : n * 1000;
-  }
-  return fallbackMs;
+  const n = toNonNegativeNumber(raw);
+  if (n === undefined) return fallbackMs;
+  return n > 1e12 ? n : n * 1000;
 }
 
 function extractTextFromContent(content: WAMessageContent): string {
@@ -160,14 +164,8 @@ function extractQuoted(ctx: WAContextInfo | undefined): QuotedRef | undefined {
 }
 
 function toFileBytes(raw: unknown): number | undefined {
-  if (raw === null || raw === undefined) return undefined;
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return Math.floor(raw);
-  if (typeof raw === 'bigint' && raw >= 0n) return Number(raw);
-  if (typeof raw === 'object' && 'toNumber' in raw && typeof (raw as { toNumber: unknown }).toNumber === 'function') {
-    const n = (raw as { toNumber: () => number }).toNumber();
-    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined;
-  }
-  return undefined;
+  const n = toNonNegativeNumber(raw);
+  return n === undefined ? undefined : Math.floor(n);
 }
 
 /**

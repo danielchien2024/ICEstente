@@ -29,6 +29,11 @@ export interface GroupInfo {
   participants: PersonRef[];
 }
 
+export interface ParticipantChange {
+  action: 'add' | 'remove' | 'modify';
+  participants: readonly PersonRef[];
+}
+
 export interface OutboundDocument {
   bytes: Uint8Array;
   mimeType: string;

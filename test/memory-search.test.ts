@@ -18,7 +18,7 @@ describe('memory v1, bilingual search & selective retrieval', () => {
       assert.equal(SCHEMA_VERSION, 1);
       assert.equal(db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger'").get(), undefined);
       const store = new Store(db);
-      store.ensureChat('g1@g.us', 'group', 'Maré', 1000);
+      store.ensureChat('g1@g.us', 'group', 'Maré');
       const first = store.insertMessage({
         chatId: 'g1@g.us', waId: 'wa1', senderId: 'u1', senderName: 'Ana', timestamp: 1000, kind: 'text',
         text: 'Olá!', lang: 'pt', isBot: false, isForwarded: false, audioSeconds: null, mediaRef: null,
@@ -59,8 +59,8 @@ describe('memory v1, bilingual search & selective retrieval', () => {
   it('searches 1-2 char Han, PT accents/plurals, audio transcripts, and isolates chats', () => {
     const db = openDatabase(':memory:');
     const store = new Store(db);
-    store.ensureChat('g1@g.us', 'group', 'G1', 1000);
-    store.ensureChat('g2@g.us', 'group', 'G2', 1000);
+    store.ensureChat('g1@g.us', 'group', 'G1');
+    store.ensureChat('g2@g.us', 'group', 'G2');
 
     const add = (chatId: string, waId: string, text: string | null, ts: number, kind: 'text' | 'audio' = 'text') =>
       store.insertMessage({
@@ -83,12 +83,17 @@ describe('memory v1, bilingual search & selective retrieval', () => {
     assert.deepEqual(store.search('g1@g.us', buildFtsQuery(['合同'])!, 10).map((m) => m.id), [mContract.id]);
     assert.deepEqual(store.search('g1@g.us', buildFtsQuery(['发票'])!, 10).map((m) => m.id), [mAudio.id]);
     assert.deepEqual(store.search('g1@g.us', buildFtsQuery(['fornecedores', 'reunioes'])!, 10).map((m) => m.id), [mSupplier.id]);
+
+    // Unified Han bigram extraction matches long Chinese sentences in FTS5, topics, and author boost.
+    const zhTerms = extractTerms('帮我看看王明关于合同发票说了什么');
+    assert.ok(zhTerms.includes('王明') && zhTerms.includes('合同') && zhTerms.includes('发票'));
+    assert.ok(store.search('g1@g.us', buildFtsQuery(zhTerms)!, 10).some((m) => m.id === mContract.id));
   });
 
-  it('protects recent corrections under tight budget, retrieves older FTS matches, and detects focused documents', () => {
+  it('protects recent corrections under tight budget, retrieves older FTS matches, preserves related group window, and detects focused documents', () => {
     const db = openDatabase(':memory:');
     const store = new Store(db);
-    store.ensureChat('g1@g.us', 'group', 'Comex', 1000);
+    store.ensureChat('g1@g.us', 'group', 'Comex');
 
     for (let i = 0; i < 6; i++) {
       store.insertMessage({
@@ -127,6 +132,30 @@ describe('memory v1, bilingual search & selective retrieval', () => {
     });
     assert.equal(focused.hasDocument, true);
     assert.deepEqual(focused.focusedDocs.map((d) => d.id), [doc.id]);
+
+    // Chinese topic match + related group keeps its recent slice even when DM has many newer messages.
+    const put = (chatId: string, waId: string, senderId: string, senderName: string, ts: number, text: string) =>
+      store.insertMessage({ chatId, waId, senderId, senderName, timestamp: ts, kind: 'text', text, lang: 'zh', isBot: false, isForwarded: false, audioSeconds: null, mediaRef: null }).id;
+    store.ensureChat('dm@s.whatsapp.net', 'direct', 'ICE');
+    store.ensureChat('g_sz@g.us', 'group', '深圳工厂');
+    store.setChatStatus('g_sz@g.us', 'active', null, 1000);
+    store.setIcePresence('g_sz@g.us', 'ice1', 1000);
+    const gIds = [0, 1, 2, 3].map((i) => put('g_sz@g.us', `sz_${i}`, 'u1', '王明', 2000 + i * 100, `深圳出货批次 ${i}`));
+    for (let i = 0; i < 6; i++) put('dm@s.whatsapp.net', `dm_${i}`, 'ice1', 'ICE', 90_000 + i * 100, `私聊闲聊 ${i}`);
+    store.activateMemory('g_sz@g.us', 'g_sz@g.us', 4, gIds);
+    const mem = store.memory('g_sz@g.us')!;
+    store.saveMemory('g_sz@g.us', mem.cursor, mem.wanted, [{ text: '王明昨天确认发货', sources: [gIds[0]!], audience: 'ice1' }]);
+    const dmAskId = put('dm@s.whatsapp.net', 'dm_ask', 'ice1', 'ICE', 99_000, '帮我看看王明昨天确认了什么');
+    const cross = retrieveContext(
+      store,
+      { recentMessages: 6, contextTokenBudget: 4000 },
+      {
+        triggerMessage: store.getMessage(dmAskId)!, intent: 'ask', terms: extractTerms('帮我看看王明昨天确认了什么'),
+        readable: () => true, ice: { id: 'ice1', groups: new Map([['g_sz@g.us', '深圳工厂']]), named: [] },
+      },
+    );
+    assert.ok(cross.memory.some((n) => n.includes('王明昨天确认发货')));
+    assert.ok(gIds.every((id) => cross.sourceIds.includes(id)));
     db.close();
   });
 });

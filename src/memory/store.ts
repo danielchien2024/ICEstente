@@ -6,7 +6,6 @@ import type {
   ChatType,
   DetectedLang,
   FeedbackEmoji,
-  Intent,
   MediaStatus,
   MessageKind,
   ParticipantRole,
@@ -112,7 +111,6 @@ function toSchedule(r: Row): StoredSchedule {
     targetChatId: String(r['target_chat_id']),
     text: String(r['text']),
     sendAt: Number(r['send_at']),
-    createdAt: Number(r['created_at']),
   };
 }
 
@@ -295,16 +293,13 @@ export class Store {
     return s(this.get('SELECT value FROM kv WHERE key = ?', key)?.['value']);
   }
 
-  setKv(key: string, value: string, now: number): void {
-    this.run(
-      'INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
-      key, value, now,
-    );
+  setKv(key: string, value: string): void {
+    this.run('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value', key, value);
   }
 
   /** Sets the key only if absent. Returns true when this call created it. */
-  setKvOnce(key: string, value: string, now: number): boolean {
-    return this.run('INSERT OR IGNORE INTO kv (key, value, updated_at) VALUES (?, ?, ?)', key, value, now).changes === 1;
+  setKvOnce(key: string, value: string): boolean {
+    return this.run('INSERT OR IGNORE INTO kv (key, value) VALUES (?, ?)', key, value).changes === 1;
   }
 
   // ---------------------------------------------------------------- chats
@@ -313,20 +308,17 @@ export class Store {
     return r ? toChat(r) : null;
   }
 
-  ensureChat(id: string, type: ChatType, name: string | null, now: number): ChatRow {
+  ensureChat(id: string, type: ChatType, name: string | null): ChatRow {
     this.run(
-      `INSERT INTO chats (id, type, name, status, updated_at) VALUES (?, ?, ?, 'unknown', ?)
-       ON CONFLICT (id) DO UPDATE SET name = COALESCE(excluded.name, chats.name), updated_at = excluded.updated_at`,
-      id, type, name, now,
+      `INSERT INTO chats (id, type, name, status) VALUES (?, ?, ?, 'unknown')
+       ON CONFLICT (id) DO UPDATE SET name = COALESCE(excluded.name, chats.name)`,
+      id, type, name,
     );
     return this.getChat(id) as ChatRow;
   }
 
   setChatStatus(id: string, status: ChatStatus, leaveAfter: number | null, now: number): void {
-    this.run(
-      'UPDATE chats SET status = ?, leave_after = ?, evaluated_at = ?, updated_at = ? WHERE id = ?',
-      status, leaveAfter, now, now, id,
-    );
+    this.run('UPDATE chats SET status = ?, leave_after = ?, evaluated_at = ? WHERE id = ?', status, leaveAfter, now, id);
   }
 
   /** Clears cached evaluation freshness on active groups (all groups, or a specific group). */
@@ -350,26 +342,26 @@ export class Store {
 
   // ---------------------------------------------------------------- identity & profiles
   /** Resolves a person reference, learning LID↔phone links when both are present. */
-  resolve(ref: PersonRef, now: number): ResolvedIdentity {
+  resolve(ref: PersonRef): ResolvedIdentity {
     const ids = refIds(ref);
     if (ids.lid && ids.phone) {
       this.run(
-        'INSERT INTO identity_links (lid, phone, updated_at) VALUES (?, ?, ?) ON CONFLICT (lid) DO UPDATE SET phone = excluded.phone, updated_at = excluded.updated_at',
-        ids.lid, ids.phone, now,
+        'INSERT INTO identity_links (lid, phone) VALUES (?, ?) ON CONFLICT (lid) DO UPDATE SET phone = excluded.phone',
+        ids.lid, ids.phone,
       );
     }
     const phone = ids.phone ?? (ids.lid ? s(this.get('SELECT phone FROM identity_links WHERE lid = ?', ids.lid)?.['phone']) : null);
     return { personId: phone ? phoneJid(phone) : ids.jid, phone, jid: ids.jid };
   }
 
-  bumpLang(personId: string, displayName: string | null, lang: DetectedLang, now: number): void {
+  bumpLang(personId: string, displayName: string | null, lang: DetectedLang): void {
     const pt = lang === 'pt' ? 1 : 0;
     const zh = lang === 'zh' ? 1 : 0;
     this.run(
-      `INSERT INTO participant_profiles (person_id, display_name, pt_count, zh_count, updated_at) VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO participant_profiles (person_id, display_name, pt_count, zh_count) VALUES (?, ?, ?, ?)
        ON CONFLICT (person_id) DO UPDATE SET display_name = COALESCE(excluded.display_name, display_name),
-         pt_count = pt_count + excluded.pt_count, zh_count = zh_count + excluded.zh_count, updated_at = excluded.updated_at`,
-      personId, displayName, pt, zh, now,
+         pt_count = pt_count + excluded.pt_count, zh_count = zh_count + excluded.zh_count`,
+      personId, displayName, pt, zh,
     );
   }
 
@@ -423,14 +415,24 @@ export class Store {
     return r ? toMessage(r) : null;
   }
 
-  /** Apply the audience before LIMIT so an absence never masks the last visible messages. */
-  recentBefore(chatId: string, beforeId: number, limit: number, audience?: string): StoredMessage[] {
+  /** Apply the audience before LIMIT so an absence never masks the last visible messages. Accepts one or more chat IDs. */
+  recentBefore(chats: string | readonly string[], beforeId: number, limit: number, audience?: string): StoredMessage[] {
     if (limit <= 0) return [];
-    return this.all(
-      `SELECT * FROM messages WHERE chat_id = ? AND id < ?
-       AND (? IS NULL OR ice_audience = ?) ORDER BY ts DESC, id DESC LIMIT ?`,
-      chatId, beforeId, audience ?? null, audience ?? null, limit,
-    ).map(toMessage).reverse();
+    const list = typeof chats === 'string' ? [chats] : chats;
+    if (list.length === 0) return [];
+    const rows =
+      list.length === 1
+        ? this.all(
+            `SELECT * FROM messages WHERE chat_id = ? AND id < ?
+             AND (? IS NULL OR ice_audience = ?) ORDER BY ts DESC, id DESC LIMIT ?`,
+            list[0]!, beforeId, audience ?? null, audience ?? null, limit,
+          )
+        : this.all(
+            `SELECT * FROM messages WHERE chat_id IN (SELECT value FROM json_each(?)) AND id < ?
+             AND (? IS NULL OR ice_audience = ?) ORDER BY ts DESC, id DESC LIMIT ?`,
+            JSON.stringify(list), beforeId, audience ?? null, audience ?? null, limit,
+          );
+    return rows.map(toMessage).reverse();
   }
 
   /** The message a lone mention most likely refers to: last non-bot message with text or eligible media (excluding textless `other`). */
@@ -710,23 +712,19 @@ export class Store {
   }
 
   // ---------------------------------------------------------------- requests
-  insertRequest(
-    r: { chatId: string; triggerMessageId: number; requesterId: string; intent: Intent; targetKind: string },
-    now: number,
-  ): { id: number; inserted: boolean } {
+  insertRequest(triggerMessageId: number): { id: number; inserted: boolean } {
     const res = this.run(
-      `INSERT OR IGNORE INTO requests (chat_id, trigger_message_id, requester_id, intent, target_kind, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
-      r.chatId, r.triggerMessageId, r.requesterId, r.intent, r.targetKind, now, now,
+      "INSERT OR IGNORE INTO requests (trigger_message_id, status) VALUES (?, 'pending')",
+      triggerMessageId,
     );
     if (res.changes === 1) return { id: res.lastInsertRowid, inserted: true };
-    const existing = this.get('SELECT id FROM requests WHERE trigger_message_id = ?', r.triggerMessageId);
+    const existing = this.get('SELECT id FROM requests WHERE trigger_message_id = ?', triggerMessageId);
     return { id: Number(existing?.['id']), inserted: false };
   }
 
-  getRequest(id: number) {
-    const r = this.get('SELECT status, status_reason, cost_micros FROM requests WHERE id = ?', id);
-    return r ? { status: r.status as RequestStatus, statusReason: s(r.status_reason), costMicros: Number(r.cost_micros) } : null;
+  getRequest(id: number): { status: RequestStatus } | null {
+    const r = this.get('SELECT status FROM requests WHERE id = ?', id);
+    return r ? { status: r.status as RequestStatus } : null;
   }
 
   requestByResponseMessage(messageId: number) {
@@ -736,52 +734,47 @@ export class Store {
       : null;
   }
 
-  expirePendingRequests(now: number, reason: string): number {
-    return this.run(
-      "UPDATE requests SET status = 'expired', status_reason = ?, updated_at = ? WHERE status = 'pending'",
-      reason, now,
-    ).changes;
+  expirePendingRequests(): number {
+    return this.run("UPDATE requests SET status = 'expired' WHERE status = 'pending'").changes;
   }
 
   finishRequest(
     id: number,
     patch: {
       status: RequestStatus;
-      reason?: string | null;
       targetMessageId?: number | null;
-      responseLang?: string | null;
       responseMessageId?: number | null;
       sources?: number[];
-      model?: string | null;
-      costMicros?: number;
     },
-    now: number,
   ): void {
     this.run(
-      `UPDATE requests SET status = ?, status_reason = ?, target_message_id = COALESCE(?, target_message_id),
-         response_lang = COALESCE(?, response_lang), response_message_id = COALESCE(?, response_message_id),
-         sources = COALESCE(?, sources), model = COALESCE(?, model), cost_micros = cost_micros + ?, updated_at = ?
+      `UPDATE requests SET status = ?, target_message_id = COALESCE(?, target_message_id),
+         response_message_id = COALESCE(?, response_message_id), sources = COALESCE(?, sources)
        WHERE id = ?`,
-      patch.status, patch.reason ?? null, patch.targetMessageId ?? null, patch.responseLang ?? null, patch.responseMessageId ?? null,
-      patch.sources ? JSON.stringify(patch.sources) : null, patch.model ?? null, patch.costMicros ?? 0, now, id,
+      patch.status, patch.targetMessageId ?? null, patch.responseMessageId ?? null,
+      patch.sources ? JSON.stringify(patch.sources) : null, id,
     );
   }
 
   // ---------------------------------------------------------------- reactions
-  private reactionAliases(participantId: string, extraAliases: readonly string[], phone: string | null): string[] {
-    const set = new Set<string>([participantId, ...extraAliases]);
-    if (phone) {
-      for (const r of this.all('SELECT lid FROM identity_links WHERE phone = ?', phone)) {
+  private reactionAliases(sender: PersonRef): { personId: string; aliases: string[] } {
+    const resolved = this.resolve(sender);
+    const ids = refIds(sender);
+    const set = new Set<string>([resolved.personId, resolved.jid]);
+    if (ids.lid) set.add(ids.lid);
+    if (resolved.phone) {
+      for (const r of this.all('SELECT lid FROM identity_links WHERE phone = ?', resolved.phone)) {
         set.add(String(r['lid']));
       }
     }
-    return [...set];
+    return { personId: resolved.personId, aliases: [...set] };
   }
 
   /** Inserts or replaces the active 👍/👎 reaction for (bot message, resolved participant), collapsing any prior LID alias. */
-  upsertReaction(r: StoredReaction, extraAliases: readonly string[] = [], phone: string | null = null): void {
+  upsertReaction(r: Omit<StoredReaction, 'participantId'> & { sender: PersonRef }): void {
     transaction(this.db, () => {
-      const stale = this.reactionAliases(r.participantId, extraAliases, phone).filter((id) => id !== r.participantId);
+      const { personId, aliases } = this.reactionAliases(r.sender);
+      const stale = aliases.filter((id) => id !== personId);
       if (stale.length > 0) {
         this.run(
           'DELETE FROM reactions WHERE message_id = ? AND participant_id IN (SELECT value FROM json_each(?))',
@@ -798,13 +791,13 @@ export class Store {
            participant_role = excluded.participant_role,
            emoji = excluded.emoji,
            ts = excluded.ts`,
-        r.chatId, r.messageId, r.requestId, r.participantId, r.participantRole, r.emoji, r.timestamp,
+        r.chatId, r.messageId, r.requestId, personId, r.participantRole, r.emoji, r.timestamp,
       );
     });
   }
 
-  deleteReaction(messageId: number, participantId: string, extraAliases: readonly string[] = [], phone: string | null = null): boolean {
-    const aliases = this.reactionAliases(participantId, extraAliases, phone);
+  deleteReaction(messageId: number, sender: PersonRef): boolean {
+    const { aliases } = this.reactionAliases(sender);
     return (
       this.run(
         'DELETE FROM reactions WHERE message_id = ? AND participant_id IN (SELECT value FROM json_each(?))',
@@ -878,28 +871,28 @@ export class Store {
     return this.compactOwnerItems('tasks', owner, this.listOpenTasks(owner));
   }
 
-  createSchedule(owner: string, targetChatId: string, text: string, sendAt: number, now: number): StoredSchedule {
+  createSchedule(owner: string, targetChatId: string, text: string, sendAt: number): StoredSchedule {
     return toSchedule(
       this.get(
-        `INSERT INTO scheduled_messages (owner, id, target_chat_id, text, send_at, created_at)
-         SELECT ?, COALESCE(MAX(id), 0) + 1, ?, ?, ?, ?
+        `INSERT INTO scheduled_messages (owner, id, target_chat_id, text, send_at)
+         SELECT ?, COALESCE(MAX(id), 0) + 1, ?, ?, ?
          FROM scheduled_messages WHERE owner = ?
-         RETURNING owner, id, target_chat_id, text, send_at, created_at`,
-        owner, targetChatId, text, sendAt, now, owner,
+         RETURNING owner, id, target_chat_id, text, send_at`,
+        owner, targetChatId, text, sendAt, owner,
       )!,
     );
   }
 
   listPendingSchedules(owner: string): StoredSchedule[] {
     return this.all(
-      'SELECT owner, id, target_chat_id, text, send_at, created_at FROM scheduled_messages WHERE owner = ? ORDER BY id ASC',
+      'SELECT owner, id, target_chat_id, text, send_at FROM scheduled_messages WHERE owner = ? ORDER BY id ASC',
       owner,
     ).map(toSchedule);
   }
 
   listDueSchedules(now: number): StoredSchedule[] {
     return this.all(
-      'SELECT owner, id, target_chat_id, text, send_at, created_at FROM scheduled_messages WHERE send_at <= ? ORDER BY send_at ASC, owner ASC, id ASC',
+      'SELECT owner, id, target_chat_id, text, send_at FROM scheduled_messages WHERE send_at <= ? ORDER BY send_at ASC, owner ASC, id ASC',
       now,
     ).map(toSchedule);
   }

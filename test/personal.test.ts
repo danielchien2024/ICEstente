@@ -77,8 +77,8 @@ describe('Personal tasks & scheduled messages (Admin & ICE DMs)', () => {
     assert.equal(engine.personal.listOpenTasks(ADMIN_MEMORY_SCOPE)[0]?.id, 1);
 
     // Schedules /s & /sx isolation + numbering reset
-    store.ensureChat(ICE_JID, 'direct', 'ICE', clock.now());
-    store.createSchedule('ice:5511999992222', ICE_JID, '确认付款', clock.now() + 3600_000, clock.now());
+    store.ensureChat(ICE_JID, 'direct', 'ICE');
+    store.createSchedule('ice:5511999992222', ICE_JID, '确认付款', clock.now() + 3600_000);
     assert.equal((await engine.onMessage(makeDmMsg(AUTH_JID, { messageId: 's_a', text: '/s', timestamp: clock.now() + 5000 }))).status, 'schedule_replied');
     assert.match(wa.sent.at(-1)!.text, /Nenhum agendamento/);
     assert.equal((await engine.onMessage(makeDmMsg(ICE_JID, { messageId: 'sx_i', text: '/sx 1', timestamp: clock.now() + 6000 }))).status, 'schedule_replied');
@@ -153,10 +153,10 @@ describe('Personal tasks & scheduled messages (Admin & ICE DMs)', () => {
     wa.sendError = null;
 
     // 3. Create #2 (to stay pending for Monday compaction) & #3 (revoked group), then advance to Mon 09:05 SP.
-    store.createSchedule(ADMIN_MEMORY_SCOPE, AUTH_JID, 'Futuro terça', Date.parse('2026-12-22T15:00:00Z'), clock.now());
-    store.ensureChat('revoked@g.us', 'group', 'Revogado', clock.now());
+    store.createSchedule(ADMIN_MEMORY_SCOPE, AUTH_JID, 'Futuro terça', Date.parse('2026-12-22T15:00:00Z'));
+    store.ensureChat('revoked@g.us', 'group', 'Revogado');
     store.setChatStatus('revoked@g.us', 'left', null, clock.now());
-    store.createSchedule(ADMIN_MEMORY_SCOPE, 'revoked@g.us', 'Descartar', Date.parse('2026-12-21T11:00:00Z'), clock.now());
+    store.createSchedule(ADMIN_MEMORY_SCOPE, 'revoked@g.us', 'Descartar', Date.parse('2026-12-21T11:00:00Z'));
 
     // Suspended group defers without deleting; once active, dispatches & compacts remaining #2 -> #1.
     clock.set('2026-12-21T12:05:00Z');

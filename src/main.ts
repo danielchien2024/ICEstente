@@ -114,7 +114,7 @@ async function main(): Promise<void> {
       });
       const result = await Promise.race([
         drain().catch((err) => {
-          log.error('shutdown.drain_failed', { error: err instanceof Error ? err.message : String(err) });
+          log.error('shutdown.drain_failed', { error: err });
           return 'done' as const;
         }),
         timeout,
@@ -125,7 +125,7 @@ async function main(): Promise<void> {
     } finally {
       if (timer) clearTimeout(timer);
       await wa.stop().catch((err) => {
-        log.error('shutdown.wa_stop_failed', { error: err instanceof Error ? err.message : String(err) });
+        log.error('shutdown.wa_stop_failed', { error: err });
       });
       try {
         authHandle.close();

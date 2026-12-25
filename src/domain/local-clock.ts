@@ -9,6 +9,7 @@ export interface LocalTimeParts {
 }
 
 export interface LocalClock {
+  readonly timeZone: string;
   parts(ms: number): LocalTimeParts;
   formatDateTime(ms: number): string;
   toUtcMs(year: number, month: number, day: number, hour: number, minute: number): number | null;
@@ -81,7 +82,7 @@ export function createLocalClock(timeZone: string): LocalClock {
     return utcMs;
   };
 
-  return { parts, formatDateTime, toUtcMs };
+  return { timeZone, parts, formatDateTime, toUtcMs };
 }
 
 export function isWeekday(weekday: string): boolean {

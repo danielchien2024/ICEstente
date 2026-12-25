@@ -7,8 +7,7 @@ export const SCHEMA_VERSION = 1;
 const SCHEMA = `
 CREATE TABLE kv (
   key TEXT PRIMARY KEY,
-  value TEXT NOT NULL,
-  updated_at INTEGER NOT NULL
+  value TEXT NOT NULL
 );
 
 CREATE TABLE chats (
@@ -23,15 +22,13 @@ CREATE TABLE chats (
   admin_present INTEGER NOT NULL DEFAULT 0,
   memory_scope TEXT,
   memory_through INTEGER NOT NULL DEFAULT 0,
-  evaluated_at INTEGER,
-  updated_at INTEGER NOT NULL
+  evaluated_at INTEGER
 );
 
 -- LID <-> phone links learned from the transport (persisted across restarts).
 CREATE TABLE identity_links (
   lid TEXT PRIMARY KEY,
-  phone TEXT NOT NULL,
-  updated_at INTEGER NOT NULL
+  phone TEXT NOT NULL
 );
 
 -- Per-person language habit, used to pick the reply language.
@@ -39,8 +36,7 @@ CREATE TABLE participant_profiles (
   person_id TEXT PRIMARY KEY,
   display_name TEXT,
   pt_count INTEGER NOT NULL DEFAULT 0,
-  zh_count INTEGER NOT NULL DEFAULT 0,
-  updated_at INTEGER NOT NULL
+  zh_count INTEGER NOT NULL DEFAULT 0
 );
 
 -- Primary memory: original messages, audio transcripts, and extracted media text.
@@ -71,8 +67,8 @@ CREATE TABLE messages (
   UNIQUE (chat_id, wa_id)
 );
 CREATE INDEX idx_messages_chat_ts ON messages (chat_id, ts, id);
-CREATE INDEX idx_messages_audio_queue ON messages (media_status, id)
-  WHERE kind = 'audio' AND media_status IN ('pending', 'processing');
+CREATE INDEX idx_messages_audio_queue ON messages (id)
+  WHERE kind = 'audio' AND media_status = 'pending';
 CREATE INDEX idx_messages_media_sha256 ON messages (kind, media_sha256)
   WHERE media_sha256 IS NOT NULL AND media_status = 'done';
 
@@ -83,23 +79,13 @@ CREATE VIRTUAL TABLE message_fts USING fts5 (body, tokenize = 'unicode61 remove_
 -- Requests addressed to the bot, with traceability of the sources used.
 CREATE TABLE requests (
   id INTEGER PRIMARY KEY,
-  chat_id TEXT NOT NULL REFERENCES chats(id),
   trigger_message_id INTEGER NOT NULL UNIQUE REFERENCES messages(id),
-  requester_id TEXT NOT NULL,
-  intent TEXT NOT NULL,
-  target_kind TEXT NOT NULL,
-  target_message_id INTEGER REFERENCES messages(id),
-  response_lang TEXT,
   status TEXT NOT NULL CHECK (status IN ('pending', 'done', 'denied', 'failed', 'expired')),
-  status_reason TEXT,
+  target_message_id INTEGER REFERENCES messages(id),
   response_message_id INTEGER REFERENCES messages(id),
-  sources TEXT,
-  model TEXT,
-  cost_micros INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  sources TEXT
 );
-CREATE INDEX idx_requests_response ON requests (response_message_id);
+CREATE INDEX idx_requests_response ON requests (response_message_id) WHERE response_message_id IS NOT NULL;
 
 -- Active passive feedback reactions on persisted bot messages (at most 1 per bot message + participant).
 CREATE TABLE reactions (
@@ -112,8 +98,6 @@ CREATE TABLE reactions (
   ts INTEGER NOT NULL,
   PRIMARY KEY (message_id, participant_id)
 );
-CREATE INDEX idx_reactions_chat_ts ON reactions (chat_id, ts);
-CREATE INDEX idx_reactions_request ON reactions (request_id) WHERE request_id IS NOT NULL;
 
 -- Open per-principal tasks for Admin (unified) and ICE DMs (deleted on completion).
 CREATE TABLE tasks (
@@ -132,7 +116,6 @@ CREATE TABLE scheduled_messages (
   target_chat_id TEXT NOT NULL REFERENCES chats(id),
   text TEXT NOT NULL,
   send_at INTEGER NOT NULL,
-  created_at INTEGER NOT NULL,
   PRIMARY KEY (owner, id)
 );
 CREATE INDEX idx_scheduled_messages_send_at ON scheduled_messages (send_at);

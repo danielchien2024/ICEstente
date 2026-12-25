@@ -26,7 +26,7 @@ export class MemoryWorker {
         try {
           if (await this.process(key)) this.queued.add(key);
         } catch (err) {
-          this.deps.log.warn('memory.update_failed', { scope: key, error: err instanceof Error ? err.message : String(err) });
+          this.deps.log.warn('memory.update_failed', { scope: key, error: err });
         }
       }
     }).finally(() => {

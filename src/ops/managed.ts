@@ -1,4 +1,4 @@
-import { existsSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { loadConfig, type Config } from '../config.ts';
@@ -34,11 +34,13 @@ export function supervise(config: Config, wa: WhatsAppPort, db: DatabaseSync, se
   let running: Promise<void> | undefined;
   async function capture() {
     try {
+      rmSync(staging, { recursive: true, force: true });
       await snapshot(staging, db, session, billing);
       renameSync(staging, ready);
       log.info('backup.ready');
     } catch (err) {
-      log.error('backup.failed', { error: err instanceof Error ? err.message : String(err) });
+      rmSync(staging, { recursive: true, force: true });
+      log.error('backup.failed', { error: err });
     } finally { running = undefined; }
   }
   function beat() {
