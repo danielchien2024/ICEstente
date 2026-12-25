@@ -18,7 +18,7 @@ export function managedConfig(env: NodeJS.ProcessEnv): Config {
 
 // Show the effective switches before activation without opening the databases or connecting.
 if (import.meta.main) {
-  process.loadEnvFile('/etc/sinobridge/.env');
+  process.loadEnvFile('/etc/icestente/.env');
   const { wa, logMessageContent, rejectCalls, unauthorizedGroupAction, monthlyBudgetUsd } = managedConfig(process.env);
   console.log(JSON.stringify({ shadowMode: wa.shadowMode, markOnline: wa.markOnline,
     logMessageContent, rejectCalls, unauthorizedGroupAction, monthlyBudgetUsd }));

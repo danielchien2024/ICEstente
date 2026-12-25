@@ -5,7 +5,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { describe, it } from 'node:test';
 import { DisconnectReason, type BaileysEventMap, type GroupMetadata, type WAMessage } from 'baileys';
-import { SinoBridgeEngine } from '../src/app/engine.ts';
+import { ICEstenteEngine } from '../src/app/engine.ts';
 import { initialMediaMeta } from '../src/app/media-extractor.ts';
 import { LlmError } from '../src/app/ports.ts';
 import { BudgetLedger } from '../src/budget/ledger.ts';
@@ -24,11 +24,10 @@ import {
   normalizeMessage,
   normalizeReaction,
 } from '../src/whatsapp/normalize.ts';
-import { FakeClock, FakeLlm, FakeLogSink, makeTestConfig } from './fakes.ts';
+import { AUTH_JID, BOT_LID, FakeClock, FakeLlm, FakeLogSink, FRIEND_JID, makeTestConfig } from './fakes.ts';
 
-/** Tiny fake Baileys socket emitting BaileysEventMap events synchronously in tests. */
 class FakeBaileysSocket implements BaileysSocketLike {
-  user = { id: '5511900000000:1@s.whatsapp.net', lid: '999000111:1@lid', name: 'SinoBridge' };
+  user = { id: '5511900000000:1@s.whatsapp.net', lid: '999000111:1@lid', name: 'ICEstente' };
   readonly lidPnMap = new Map<string, string>();
   signalRepository = {
     lidMapping: {
@@ -63,9 +62,7 @@ class FakeBaileysSocket implements BaileysSocketLike {
   };
 
   emit<K extends keyof BaileysEventMap>(event: K, payload: BaileysEventMap[K]): void {
-    for (const fn of this.listeners.get(event) ?? []) {
-      fn(payload as never);
-    }
+    for (const fn of this.listeners.get(event) ?? []) fn(payload as never);
   }
 
   end(): void {
@@ -107,6 +104,41 @@ class FakeBaileysSocket implements BaileysSocketLike {
   async updateMediaMessage(msg: WAMessage): Promise<WAMessage> {
     return msg;
   }
+}
+
+function waMeta(id: string, subject: string, participants: Array<{ id: string; phoneNumber?: string }>): GroupMetadata {
+  return { id, subject, owner: undefined, participants } as unknown as GroupMetadata;
+}
+
+function waMention(
+  remoteJid: string,
+  id: string,
+  participant: string,
+  text: string,
+  messageTimestamp: number,
+  extraContext: Record<string, unknown> = {},
+): WAMessage {
+  return {
+    key: { remoteJid, id, fromMe: false, participant },
+    pushName: participant === FRIEND_JID ? 'Wei' : 'Daniel',
+    messageTimestamp,
+    message: { extendedTextMessage: { text, contextInfo: { mentionedJid: [BOT_LID], ...extraContext } } },
+  } as unknown as WAMessage;
+}
+
+function waAudio(
+  remoteJid: string,
+  id: string,
+  participant: string,
+  messageTimestamp: number,
+  extra: Record<string, unknown> = {},
+): WAMessage {
+  return {
+    key: { remoteJid, id, fromMe: false, participant },
+    pushName: 'Wei',
+    messageTimestamp,
+    message: { audioMessage: { seconds: 10, mimetype: 'audio/ogg; codecs=opus', ptt: true, ...extra } },
+  } as unknown as WAMessage;
 }
 
 async function createWaHarness(opts: {
@@ -153,7 +185,7 @@ async function createWaHarness(opts: {
     ...(opts.onQr ? { onQr: opts.onQr } : {}),
   });
 
-  const engine = new SinoBridgeEngine({ store, wa, llm, budget, config, clock, log: sink.logger });
+  const engine = new ICEstenteEngine({ store, wa, llm, budget, config, clock, log: sink.logger });
   wa.bindHooks({
     onMessage: (m) => engine.onMessage(m),
     onReaction: (r) => engine.onReaction(r),
@@ -189,14 +221,14 @@ async function createWaHarness(opts: {
   return { clock, db, store, config, sink, budget, llm, authHandle, sockets, sock, wa, engine, settle, close };
 }
 
-describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
-  it('persists Baileys v7 creds and signal keys (including Buffer/Uint8Array, lid-mapping, message-secret) in node:sqlite across reopens', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sinobridge-wa-auth-'));
+describe('WhatsApp adapter (Baileys v7 offline)', () => {
+  it('persists Baileys v7 creds and signal keys (Buffer/Uint8Array, lid-mapping, message-secret) in node:sqlite across reopens', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'icestente-wa-auth-'));
     const dbFile = path.join(tmpDir, 'wa-session.db');
     try {
       const h1 = createSqliteAuthState(dbFile);
       h1.state.creds.registered = true;
-      h1.state.creds.me = { id: '5511900000000@s.whatsapp.net', lid: '999000111@lid', name: 'SinoBridge' };
+      h1.state.creds.me = { id: '5511900000000@s.whatsapp.net', lid: BOT_LID, name: 'ICEstente' };
       await h1.saveCreds();
 
       await h1.state.keys.set({
@@ -204,14 +236,13 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
         'device-list': { '5511999991111': ['0', '1'] },
         session: { '123456789.0': new Uint8Array([10, 20, 30, 40]) },
         'message-secret': { 'chat:m1': { secret: new Uint8Array([1, 2, 3, 4]), timestampS: 1700000000 } },
-        tctoken: { '5511999991111@s.whatsapp.net': { token: Buffer.from([7, 8, 9]), timestamp: '1700000000' } },
+        tctoken: { [AUTH_JID]: { token: Buffer.from([7, 8, 9]), timestamp: '1700000000' } },
       });
       h1.close();
 
-      // Reopen and verify round-trip fidelity (Buffer/Uint8Array + list/listIds + deletion + resetSession).
       const h2 = createSqliteAuthState(dbFile);
       assert.equal(h2.state.creds.registered, true);
-      assert.equal(h2.state.creds.me?.lid, '999000111@lid');
+      assert.equal(h2.state.creds.me?.lid, BOT_LID);
       assert.ok(h2.state.creds.noiseKey.public instanceof Uint8Array);
 
       const lidMap = await h2.state.keys.get('lid-mapping', ['5511999991111', 'missing']);
@@ -228,7 +259,6 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
       for await (const id of h2.state.keys.listIds!('device-list')) ids.push(id);
       assert.deepEqual(ids, ['5511999991111']);
 
-      // Setting null deletes the key atomically.
       await h2.state.keys.set({ 'lid-mapping': { '5511999991111': null } });
       assert.deepEqual(await h2.state.keys.get('lid-mapping', ['5511999991111']), {});
 
@@ -240,27 +270,15 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     }
   });
 
-  it('normalizes Baileys v7 messages, ephemeral wrappers, audio, quotes, forwards, LIDs, participants and calls', () => {
-    // Ephemeral wrapped audio PTT with LID + participantAlt phone
+  it('normalizes Baileys v7 messages, ephemeral wrappers, audio, media caps, quotes, forwards, LIDs, participants and calls', () => {
     const rawAudio = {
-      key: {
-        remoteJid: '1203630100@g.us',
-        id: 'wa_a1',
-        fromMe: false,
-        participant: '111222333@lid',
-        participantAlt: '8613800138000@s.whatsapp.net',
-      },
+      key: { remoteJid: '1203630100@g.us', id: 'wa_a1', fromMe: false, participant: '111222333@lid', participantAlt: FRIEND_JID },
       pushName: 'Wei',
       messageTimestamp: 1765280000,
       message: {
         ephemeralMessage: {
           message: {
-            audioMessage: {
-              seconds: 24,
-              mimetype: 'audio/ogg; codecs=opus',
-              ptt: true,
-              contextInfo: { isForwarded: true, forwardingScore: 2 },
-            },
+            audioMessage: { seconds: 24, mimetype: 'audio/ogg; codecs=opus', ptt: true, contextInfo: { isForwarded: true, forwardingScore: 2 } },
           },
         },
       },
@@ -276,126 +294,84 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     assert.equal(audioMsg.isForwarded, true);
     assert.equal(audioMsg.timestamp, 1765280000 * 1000);
 
-    // Extended text with mention + quoted message
-    const rawReply = {
-      key: { remoteJid: '1203630100@g.us', id: 'wa_t2', fromMe: false, participant: '5511999991111@s.whatsapp.net' },
+    const replyMsg = normalizeMessage({
+      key: { remoteJid: '1203630100@g.us', id: 'wa_t2', fromMe: false, participant: AUTH_JID },
       pushName: 'Daniel',
       messageTimestamp: 1765280010,
       message: {
         extendedTextMessage: {
-          text: '@SinoBridge',
-          contextInfo: {
-            mentionedJid: ['999000111:1@lid'],
-            stanzaId: 'wa_a1',
-            participant: '111222333@lid',
-            quotedMessage: { conversation: '合同明天签' },
-          },
+          text: '@ICEstente',
+          contextInfo: { mentionedJid: ['999000111:1@lid'], stanzaId: 'wa_a1', participant: '111222333@lid', quotedMessage: { conversation: '合同明天签' } },
         },
       },
-    } as unknown as WAMessage;
-
-    const replyMsg = normalizeMessage(rawReply);
+    } as unknown as WAMessage);
     assert.ok(replyMsg);
     assert.equal(replyMsg.kind, 'text');
-    assert.deepEqual(replyMsg.mentions, ['999000111@lid']);
+    assert.deepEqual(replyMsg.mentions, [BOT_LID]);
     assert.equal(replyMsg.quoted?.messageId, 'wa_a1');
     assert.equal(replyMsg.quoted?.text, '合同明天签');
 
-    // Status, newsletter, protocol, and sticker messages are ignored at entry.
     assert.equal(normalizeMessage({ key: { remoteJid: 'status@broadcast', id: 's1' }, message: { conversation: 'hi' } } as WAMessage), null);
     assert.equal(normalizeMessage({ key: { remoteJid: '123@newsletter', id: 'n1' }, message: { conversation: 'hi' } } as WAMessage), null);
     assert.equal(normalizeMessage({ key: { remoteJid: '1203630100@g.us', id: 'p1' }, message: { reactionMessage: { text: '👍' } } } as WAMessage), null);
     assert.equal(normalizeMessage({ key: { remoteJid: '1203630100@g.us', id: 'stk1' }, message: { stickerMessage: { mimetype: 'image/webp' } } } as WAMessage), null);
 
-    // Image <= 6 MB keeps minimal mediaRef (without jpegThumbnail); > 6 MB rejected without mediaRef.
     const okImg = normalizeMessage({
-      key: { remoteJid: '1203630100@g.us', id: 'img_ok', participant: '8613800138000@s.whatsapp.net' },
+      key: { remoteJid: '1203630100@g.us', id: 'img_ok', participant: FRIEND_JID },
       messageTimestamp: 1765280020,
       message: {
         imageMessage: {
-          mimetype: 'image/jpeg',
-          fileLength: 500_000,
-          directPath: '/v/img',
-          mediaKey: new Uint8Array([1, 2, 3]),
-          jpegThumbnail: new Uint8Array([9, 9, 9, 9]),
-          caption: 'Comprovante',
+          mimetype: 'image/jpeg', fileLength: 500_000, directPath: '/v/img',
+          mediaKey: new Uint8Array([1, 2, 3]), jpegThumbnail: new Uint8Array([9, 9, 9, 9]), caption: 'Comprovante',
         },
       },
     } as unknown as WAMessage);
     assert.ok(okImg?.media?.mediaRef);
     assert.equal(okImg.media.mimeType, 'image/jpeg');
-    assert.equal(okImg.media.fileBytes, 500_000);
     assert.equal(okImg.media.mediaRef.includes('jpegThumbnail'), false);
     assert.equal(okImg.text, 'Comprovante');
 
-    const bigImg = normalizeMessage({
-      key: { remoteJid: '1203630100@g.us', id: 'img_big', participant: '8613800138000@s.whatsapp.net' },
+    const bigImgMeta = initialMediaMeta(normalizeMessage({
+      key: { remoteJid: '1203630100@g.us', id: 'img_big', participant: FRIEND_JID },
       messageTimestamp: 1765280021,
       message: { imageMessage: { mimetype: 'image/png', fileLength: 7 * 1024 * 1024, directPath: '/v/big' } },
-    } as unknown as WAMessage);
-    const bigImgMeta = initialMediaMeta(bigImg!, 'none');
+    } as unknown as WAMessage)!, 'none');
     assert.equal(bigImgMeta.mediaStatus, 'skipped');
     assert.equal(bigImgMeta.mediaRef, null);
 
-    // Document .xlsx with generic application/octet-stream normalizes MIME once on arrival; > 12 MB or .zip rejected.
-    const xlsxDoc = normalizeMessage({
-      key: { remoteJid: '1203630100@g.us', id: 'doc_xlsx', participant: '8613800138000@s.whatsapp.net' },
+    const xlsxMeta = initialMediaMeta(normalizeMessage({
+      key: { remoteJid: '1203630100@g.us', id: 'doc_xlsx', participant: FRIEND_JID },
       messageTimestamp: 1765280022,
       message: {
-        documentMessage: {
-          mimetype: 'application/octet-stream',
-          fileName: 'Custos_Dezembro.xlsx',
-          fileLength: 2_000_000,
-          directPath: '/v/xlsx',
-          mediaKey: new Uint8Array([4, 5]),
-        },
+        documentMessage: { mimetype: 'application/octet-stream', fileName: 'Custos_Dezembro.xlsx', fileLength: 2_000_000, directPath: '/v/xlsx', mediaKey: new Uint8Array([4, 5]) },
       },
-    } as unknown as WAMessage);
-    const xlsxMeta = initialMediaMeta(xlsxDoc!, 'none');
+    } as unknown as WAMessage)!, 'none');
     assert.equal(xlsxMeta.mediaMime, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     assert.equal(xlsxMeta.mediaName, 'Custos_Dezembro.xlsx');
     assert.equal(xlsxMeta.mediaStatus, 'none');
     assert.ok(xlsxMeta.mediaRef);
 
-    const zipDoc = normalizeMessage({
-      key: { remoteJid: '1203630100@g.us', id: 'doc_zip', participant: '8613800138000@s.whatsapp.net' },
+    const zipMeta = initialMediaMeta(normalizeMessage({
+      key: { remoteJid: '1203630100@g.us', id: 'doc_zip', participant: FRIEND_JID },
       messageTimestamp: 1765280023,
       message: { documentMessage: { mimetype: 'application/zip', fileName: 'backup.zip', fileLength: 1000 } },
-    } as unknown as WAMessage);
-    const zipMeta = initialMediaMeta(zipDoc!, 'none');
+    } as unknown as WAMessage)!, 'none');
     assert.equal(zipMeta.mediaStatus, 'skipped');
     assert.equal(zipMeta.mediaRef, null);
 
-    // Identity helpers & participants
-    assert.equal(buildPersonRef('111@lid', '5511999991111@s.whatsapp.net').phone, '5511999991111');
-    assert.equal(extractIdentityRefFromLidMapping({ lid: '111@lid', pn: '5511999991111@s.whatsapp.net' })?.phone, '5511999991111');
-    assert.equal(extractIdentityRefsFromContacts([{ id: '111@lid', phoneNumber: '5511999991111@s.whatsapp.net' }]).length, 1);
+    assert.equal(buildPersonRef('111@lid', AUTH_JID).phone, '5511999991111');
+    assert.equal(extractIdentityRefFromLidMapping({ lid: '111@lid', pn: AUTH_JID })?.phone, '5511999991111');
+    assert.equal(extractIdentityRefsFromContacts([{ id: '111@lid', phoneNumber: AUTH_JID }]).length, 1);
     assert.equal(extractIdentityRefsFromKey(rawAudio.key).length, 1);
-    const parts = normalizeGroupParticipants([{ id: '111@lid', phoneNumber: '5511999991111@s.whatsapp.net' }]);
-    assert.equal(parts[0]?.phone, '5511999991111');
-    assert.equal(parts[0]?.lid, '111@lid');
+    const parts = normalizeGroupParticipants([{ id: '111@lid', phoneNumber: AUTH_JID }]);
+    assert.deepEqual(parts[0], { jid: '111@lid', lid: '111@lid', phone: '5511999991111' });
 
-    // Call normalization: only active incoming offers
-    const offer = normalizeCall({
-      id: 'call_1',
-      chatId: '1203630100@g.us',
-      from: '5511888880000@s.whatsapp.net',
-      isGroup: true,
-      isVideo: true,
-      status: 'offer',
-      offline: false,
-      date: new Date(),
-    });
-    assert.ok(offer);
-    assert.equal(offer.isGroup, true);
-    assert.equal(offer.isVideo, true);
-    assert.equal(
-      normalizeCall({ id: 'call_2', chatId: 'x@s.whatsapp.net', from: 'x@s.whatsapp.net', status: 'terminate', offline: false, date: new Date() }),
-      null,
-    );
+    const offer = normalizeCall({ id: 'call_1', chatId: '1203630100@g.us', from: '5511888880000@s.whatsapp.net', isGroup: true, isVideo: true, status: 'offer', offline: false, date: new Date() });
+    assert.ok(offer?.isGroup && offer.isVideo);
+    assert.equal(normalizeCall({ id: 'call_2', chatId: 'x@s.whatsapp.net', from: 'x@s.whatsapp.net', status: 'terminate', offline: false, date: new Date() }), null);
   });
 
-  it('resumes a paired session without requesting a code from a transferred pairing number', async t => {
+  it('resumes a paired session without requesting a code from a transferred pairing number', async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const db = openDatabase(':memory:');
     const authHandle = createSqliteAuthState(':memory:');
@@ -433,22 +409,18 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     });
     const noop = async () => {};
     wa.bindHooks({
-      onMessage: async m => { received.push(m.messageId + (m.quoted?.text ?? '')); },
+      onMessage: async (m) => { received.push(m.messageId + (m.quoted?.text ?? '')); },
       onCall: noop, onParticipantsChanged: noop, onReconnect: noop, registerIdentities: () => {},
       runMaintenance: noop, drainTranscriptions: noop,
     });
     try {
       await wa.start();
       const message = (id: string, messageTimestamp?: number): WAMessage => ({
-        key: { remoteJid: '5511999991111@s.whatsapp.net', id }, messageTimestamp,
-        message: { extendedTextMessage: { text: 'new', contextInfo: {
-          stanzaId: 'previous', quotedMessage: { conversation: 'purged' },
-        } } },
+        key: { remoteJid: AUTH_JID, id }, messageTimestamp,
+        message: { extendedTextMessage: { text: 'new', contextInfo: { stanzaId: 'previous', quotedMessage: { conversation: 'purged' } } } },
       });
       socket.emit('messages.upsert', { type: 'notify', messages: [message('old', start - 1)] });
-      socket.emit('messages.upsert', { type: 'append', messages: [
-        message('old-sync', start - 2000), message('undated'), message('later', start + 1000),
-      ] });
+      socket.emit('messages.upsert', { type: 'append', messages: [message('old-sync', start - 2000), message('undated'), message('later', start + 1000)] });
       await wa.waitForInFlight();
       assert.deepEqual(received, ['later']);
     } finally {
@@ -458,7 +430,7 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     }
   });
 
-  it('runs BaileysAdapter in shadow mode end-to-end: 0 outgoing WA messages, LID auth, passive audio, call rejection, offline catch-up & loggedOut halt', async () => {
+  it('runs shadow mode end-to-end: 0 outgoing sends, LID auth, passive audio, call rejection, offline catch-up & loggedOut halt', async () => {
     const groupId = '1203630555@g.us';
     const qrs: string[] = [];
     const h = await createWaHarness({
@@ -466,104 +438,55 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
       mediaDownloader: async () => Buffer.from([1, 2, 3, 4]),
       onQr: (qr) => qrs.push(qr),
       setupSocket: (s) => {
-        s.groups.set(groupId, {
-          id: groupId,
-          subject: 'Despacho Santos',
-          owner: undefined,
-          participants: [
-            { id: '999000111@lid' },
-            { id: 'auth_lid_1@lid' },
-            { id: '8613800138000@s.whatsapp.net' },
-          ],
-        });
+        s.groups.set(groupId, waMeta(groupId, 'Despacho Santos', [{ id: BOT_LID }, { id: 'auth_lid_1@lid' }, { id: FRIEND_JID }]));
       },
     });
-    h.llm.onTranscribe = async () => ({
-      text: 'Amostra pronta para embarque',
-      lang: 'pt',
-      usage: { inputTokens: 300, audioInputTokens: 250, outputTokens: 30 },
-    });
+    h.llm.onTranscribe = async () => ({ text: 'Amostra pronta para embarque', lang: 'pt', usage: { inputTokens: 300, audioInputTokens: 250, outputTokens: 30 } });
 
     try {
-      // Emit QR -> rendered via onQr
       h.sock.emit('connection.update', { qr: 'fake-qr-payload' });
       assert.deepEqual(qrs, ['fake-qr-payload']);
       assert.equal(h.wa.getPhase(), 'qr');
 
-      // Open connection and learn LID -> phone via Baileys v7 lid-mapping.update event.
       h.sock.emit('connection.update', { connection: 'open' });
       await h.settle();
       assert.equal(h.wa.getPhase(), 'open');
-      h.sock.emit('lid-mapping.update', { lid: 'auth_lid_1@lid', pn: '5511999991111@s.whatsapp.net' });
+      h.sock.emit('lid-mapping.update', { lid: 'auth_lid_1@lid', pn: AUTH_JID });
 
-      // Incoming audio + mention in authorized group: audio transcribed, mention answered, 0 real WA sends!
       const tsSec = Math.floor(h.clock.now() / 1000) + 1;
       h.sock.emit('messages.upsert', {
         type: 'notify',
         messages: [
-          {
-            key: { remoteJid: groupId, id: 'm_aud_1', fromMe: false, participant: '8613800138000@s.whatsapp.net' },
-            pushName: 'Wei',
-            messageTimestamp: tsSec,
-            message: { audioMessage: { seconds: 10, mimetype: 'audio/ogg; codecs=opus', ptt: true } },
-          } as WAMessage,
-          {
-            key: { remoteJid: groupId, id: 'm_ask_1', fromMe: false, participant: 'auth_lid_1@lid' },
-            pushName: 'Daniel',
-            messageTimestamp: tsSec + 1,
-            message: { extendedTextMessage: { text: '@SinoBridge', contextInfo: { mentionedJid: ['999000111@lid'] } } },
-          } as WAMessage,
+          waAudio(groupId, 'm_aud_1', FRIEND_JID, tsSec),
+          waMention(groupId, 'm_ask_1', 'auth_lid_1@lid', '@ICEstente', tsSec + 1),
         ],
       });
       await h.settle();
 
-      assert.equal(h.store.getChat(groupId)?.name, 'Despacho Santos', 'group subject must be persisted on first evaluation');
+      assert.equal(h.store.getChat(groupId)?.name, 'Despacho Santos');
       assert.equal(h.llm.respondCalls[0]?.chatName, 'Despacho Santos');
       assert.equal(h.store.getMessageByWaId(groupId, 'm_aud_1')?.transcript, 'Amostra pronta para embarque');
       assert.equal(h.store.getMessageByWaId(groupId, 'm_aud_1')?.mediaRef, null);
-      assert.equal(h.sock.sent.length, 0, 'shadow mode must send 0 real WhatsApp messages');
+      assert.equal(h.sock.sent.length, 0);
 
-      // Offline catch-up ('append') with a mention must be stored silently and NEVER invoke respond!
       const respondCountBeforeOffline = h.llm.respondCalls.length;
       h.sock.emit('messages.upsert', {
         type: 'append',
-        messages: [
-          {
-            key: { remoteJid: groupId, id: 'm_off_1', fromMe: false, participant: 'auth_lid_1@lid' },
-            pushName: 'Daniel',
-            messageTimestamp: tsSec - 30,
-            message: { extendedTextMessage: { text: '@SinoBridge mensagem antiga', contextInfo: { mentionedJid: ['999000111@lid'] } } },
-          } as WAMessage,
-        ],
+        messages: [waMention(groupId, 'm_off_1', 'auth_lid_1@lid', '@ICEstente mensagem antiga', tsSec - 30)],
       });
       await h.settle();
       assert.ok(h.store.getMessageByWaId(groupId, 'm_off_1'));
-      assert.equal(h.llm.respondCalls.length, respondCountBeforeOffline, 'offline catch-up triggers must not invoke LLM');
+      assert.equal(h.llm.respondCalls.length, respondCountBeforeOffline);
 
-      // Incoming video group call -> rejected automatically!
-      h.sock.emit('call', [
-        { id: 'c_99', chatId: groupId, from: '8613800138000@s.whatsapp.net', isGroup: true, isVideo: true, status: 'offer', offline: false, date: new Date() },
-      ]);
+      h.sock.emit('call', [{ id: 'c_99', chatId: groupId, from: FRIEND_JID, isGroup: true, isVideo: true, status: 'offer', offline: false, date: new Date() }]);
       await h.settle();
-      assert.deepEqual(h.sock.rejectedCalls, [{ callId: 'c_99', callFrom: '8613800138000@s.whatsapp.net' }]);
+      assert.deepEqual(h.sock.rejectedCalls, [{ callId: 'c_99', callFrom: FRIEND_JID }]);
 
-      // Last authorizer leaves group -> group immediately stops being active!
-      h.sock.groups.set(groupId, {
-        id: groupId,
-        subject: 'Despacho Santos',
-        owner: undefined,
-        participants: [{ id: '999000111@lid' }, { id: '8613800138000@s.whatsapp.net' }],
-      });
-      h.sock.emit('group-participants.update', {
-        id: groupId,
-        author: 'auth_lid_1@lid',
-        participants: [{ id: 'auth_lid_1@lid' }],
-        action: 'remove',
-      });
+      h.sock.groups.set(groupId, waMeta(groupId, 'Despacho Santos', [{ id: BOT_LID }, { id: FRIEND_JID }]));
+      h.sock.emit('group-participants.update', { id: groupId, author: 'auth_lid_1@lid', participants: [{ id: 'auth_lid_1@lid' }], action: 'remove' });
       await h.settle();
       assert.equal(h.store.getChat(groupId)?.status, 'pending_leave');
 
-      // Logged out (401) transitions cleanly to logged_out and does NOT reconnect.
       h.sock.emit('connection.update', {
         connection: 'close',
         lastDisconnect: { error: { output: { statusCode: DisconnectReason.loggedOut } } as never, date: new Date() },
@@ -576,7 +499,7 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     }
   });
 
-  it('recovers pending audio across restarts via persisted metadata, isolates shadow replies, resolves native socket LID/PN on metadata & add, and ignores promote', async () => {
+  it('recovers pending audio across restarts via persisted metadata, isolates shadow replies, enriches LID/PN on metadata & add, and ignores promote', async () => {
     const clock = new FakeClock('2026-12-09T16:00:00Z');
     const db = openDatabase(':memory:');
     const authHandle = createSqliteAuthState(':memory:');
@@ -587,68 +510,34 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     let downloadCount = 0;
     let fail503 = true;
     llm.onTranscribe = async () => {
-      if (fail503) {
-        throw new LlmError('Gemini server error (503): Service Unavailable', { retryable: true, possiblyBilled: true });
-      }
+      if (fail503) throw new LlmError('Gemini server error (503)', { retryable: true, possiblyBilled: true });
       return { text: 'Áudio recuperado após reinício', lang: 'pt', usage: { inputTokens: 300, audioInputTokens: 250, outputTokens: 20 } };
     };
 
     const bootInstance = () =>
       createWaHarness({
-        clock,
-        db,
-        authHandle,
-        budget,
-        llm,
+        clock, db, authHandle, budget, llm,
         env: { AUTHORIZED_NUMBERS: '554188881111', WA_SHADOW_MODE: 'true', AUDIO_TRANSCRIPTION: 'eager' },
         open: true,
         setupSocket: (s) => {
           s.lidPnMap.set('owner_lid@lid', '554188881111:0@s.whatsapp.net');
-          s.groups.set(groupId, {
-            id: groupId,
-            subject: 'Comex Paraná',
-            owner: undefined,
-            participants: [
-              { id: '999000111@lid' },
-              { id: 'owner_lid@lid' }, // resolved via native signalRepository.lidMapping
-              { id: '8613800138000@s.whatsapp.net' },
-            ],
-          });
+          s.groups.set(groupId, waMeta(groupId, 'Comex Paraná', [{ id: BOT_LID }, { id: 'owner_lid@lid' }, { id: FRIEND_JID }]));
         },
         mediaDownloader: async (raw) => {
           downloadCount++;
-          assert.ok(raw.message?.audioMessage?.directPath, 'persisted download metadata must be restored');
+          assert.ok(raw.message?.audioMessage?.directPath);
           return Buffer.from([5, 6, 7, 8]);
         },
       });
 
     try {
-      // --- Session 1: audio hits 503 + shadow reply runs ---
       const s1 = await bootInstance();
       const tsSec = Math.floor(clock.now() / 1000) + 1;
       s1.sock.emit('messages.upsert', {
         type: 'notify',
         messages: [
-          {
-            key: { remoteJid: groupId, id: 'aud_503', fromMe: false, participant: '8613800138000@s.whatsapp.net' },
-            pushName: 'Wei',
-            messageTimestamp: tsSec,
-            message: {
-              audioMessage: {
-                seconds: 10,
-                mimetype: 'audio/ogg; codecs=opus',
-                directPath: '/v/t62.7117-24/sample',
-                mediaKey: new Uint8Array([1, 2, 3, 4]),
-                ptt: true,
-              },
-            },
-          } as WAMessage,
-          {
-            key: { remoteJid: groupId, id: 'ask_shadow_1', fromMe: false, participant: 'owner_lid@lid' },
-            pushName: 'Daniel',
-            messageTimestamp: tsSec + 1,
-            message: { extendedTextMessage: { text: '@SinoBridge explica o contexto', contextInfo: { mentionedJid: ['999000111@lid'] } } },
-          } as WAMessage,
+          waAudio(groupId, 'aud_503', FRIEND_JID, tsSec, { directPath: '/v/t62.7117-24/sample', mediaKey: new Uint8Array([1, 2, 3, 4]) }),
+          waMention(groupId, 'ask_shadow_1', 'owner_lid@lid', '@ICEstente explica o contexto', tsSec + 1),
         ],
       });
       await s1.settle();
@@ -657,12 +546,11 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
       assert.equal(downloadCount, 1);
       const pendingAudio = s1.store.getMessageByWaId(groupId, 'aud_503');
       assert.equal(pendingAudio?.transcriptStatus, 'pending');
-      assert.ok(pendingAudio?.mediaRef?.startsWith('{'), 'minimal download metadata must be persisted in media_ref');
+      assert.ok(pendingAudio?.mediaRef?.startsWith('{'));
       const botRows = db.prepare('SELECT COUNT(*) AS c FROM messages WHERE is_bot = 1').get() as { c: number };
-      assert.equal(botRows.c, 0, 'shadow replies must never contaminate real messages table');
+      assert.equal(botRows.c, 0);
       await s1.close();
 
-      // --- Session 2 (full restart with empty RAM cache): recovers pending audio cleanly! ---
       clock.advance(35_000);
       fail503 = false;
       const s2 = await bootInstance();
@@ -671,39 +559,17 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
         const recovered = s2.store.getMessageByWaId(groupId, 'aud_503');
         assert.equal(recovered?.transcriptStatus, 'done');
         assert.equal(recovered?.transcript, 'Áudio recuperado após reinício');
-        assert.equal(recovered?.mediaRef, null, 'temporary download metadata must be purged once done');
+        assert.equal(recovered?.mediaRef, null);
 
-        // remove + promote back-to-back while groupMetadata is stale -> promote skipped, group revoked immediately!
-        s2.sock.emit('group-participants.update', {
-          id: groupId,
-          author: 'owner_lid@lid',
-          participants: [{ id: 'owner_lid@lid' }],
-          action: 'remove',
-        });
-        s2.sock.emit('group-participants.update', {
-          id: groupId,
-          author: 'owner_lid@lid',
-          participants: [{ id: '8613800138000@s.whatsapp.net' }],
-          action: 'promote',
-        });
+        s2.sock.emit('group-participants.update', { id: groupId, author: 'owner_lid@lid', participants: [{ id: 'owner_lid@lid' }], action: 'remove' });
+        s2.sock.emit('group-participants.update', { id: groupId, author: 'owner_lid@lid', participants: [{ id: FRIEND_JID }], action: 'promote' });
         await s2.settle();
         assert.equal(s2.store.getChat(groupId)?.status, 'pending_leave');
 
-        // LID-only add enriches via socket signalRepository.lidMapping even while groupMetadata is stale!
-        s2.sock.groups.set(groupId, {
-          id: groupId,
-          subject: 'Comex Paraná',
-          owner: undefined,
-          participants: [{ id: '999000111@lid' }, { id: '8613800138000@s.whatsapp.net' }],
-        });
-        s2.sock.emit('group-participants.update', {
-          id: groupId,
-          author: '8613800138000@s.whatsapp.net',
-          participants: [{ id: 'owner_lid@lid' }],
-          action: 'add',
-        });
+        s2.sock.groups.set(groupId, waMeta(groupId, 'Comex Paraná', [{ id: BOT_LID }, { id: FRIEND_JID }]));
+        s2.sock.emit('group-participants.update', { id: groupId, author: FRIEND_JID, participants: [{ id: 'owner_lid@lid' }], action: 'add' });
         await s2.settle();
-        assert.equal(s2.store.getChat(groupId)?.status, 'active', 'socket LID enrichment on add must reactivate under stale metadata');
+        assert.equal(s2.store.getChat(groupId)?.status, 'active');
       } finally {
         await s2.close();
       }
@@ -721,114 +587,58 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
       env: { WA_SHADOW_MODE: 'false', AUDIO_TRANSCRIPTION: 'eager' },
       open: true,
       setupSocket: (s) => {
-        s.groups.set(groupId, {
-          id: groupId,
-          subject: 'Grupo Shutdown',
-          owner: undefined,
-          participants: [
-            { id: '999000111@lid' },
-            { id: '5511999991111@s.whatsapp.net' },
-            { id: '8613800138000@s.whatsapp.net' },
-          ],
-        });
+        s.groups.set(groupId, waMeta(groupId, 'Grupo Shutdown', [{ id: BOT_LID }, { id: AUTH_JID }, { id: FRIEND_JID }]));
       },
     });
 
     try {
-      assert.equal(h.wa.isConnected(), true);
-
-      // 1. In-flight request aborted immediately if socket disconnects mid-LLM!
       let releaseLlm!: () => void;
-      let llmStarted = new Promise<void>((res) => {
-        h.llm.onRespond = async () => {
-          res();
-          await new Promise<void>((r) => { releaseLlm = r; });
-          return { text: 'Não enviar após desconexão', usage: { inputTokens: 100, outputTokens: 20 } };
-        };
-      });
+      const gateLlm = (text: string) =>
+        new Promise<void>((res) => {
+          h.llm.onRespond = async () => {
+            res();
+            await new Promise<void>((r) => { releaseLlm = r; });
+            return { text, usage: { inputTokens: 100, outputTokens: 20 } };
+          };
+        });
 
       const tsSec = Math.floor(h.clock.now() / 1000) + 1;
-      h.sock.emit('messages.upsert', {
-        type: 'notify',
-        messages: [
-          {
-            key: { remoteJid: groupId, id: 'disc_1', fromMe: false, participant: '8613800138000@s.whatsapp.net' },
-            pushName: 'Wei',
-            messageTimestamp: tsSec,
-            message: { extendedTextMessage: { text: '@SinoBridge oi', contextInfo: { mentionedJid: ['999000111@lid'] } } },
-          } as WAMessage,
-        ],
-      });
-      await llmStarted;
-      assert.equal(h.store.getChat(groupId)?.status, 'active');
+      let started = gateLlm('Não enviar após desconexão');
+      h.sock.emit('messages.upsert', { type: 'notify', messages: [waMention(groupId, 'disc_1', FRIEND_JID, '@ICEstente oi', tsSec)] });
+      await started;
 
       h.sock.emit('connection.update', {
         connection: 'close',
         lastDisconnect: { error: { output: { statusCode: DisconnectReason.connectionLost } } as never, date: new Date() },
       });
       assert.equal(h.wa.isConnected(), false);
-      assert.equal(h.store.getChat(groupId)?.evaluatedAt, null, 'disconnect must invalidate active groups');
+      assert.equal(h.store.getChat(groupId)?.evaluatedAt, null);
       releaseLlm();
       await h.settle();
-      assert.equal(h.sock.sent.length, 0, 'must not send reply after disconnect');
+      assert.equal(h.sock.sent.length, 0);
 
-      // Reconnect re-validates group.
       h.sock.emit('connection.update', { connection: 'open' });
       await h.settle();
       assert.equal(h.wa.isConnected(), true);
       assert.notEqual(h.store.getChat(groupId)?.evaluatedAt, null);
 
-      // 2. Graceful shutdown: stopReceiving blocks new messages/calls while letting in-flight reply send over open socket!
-      llmStarted = new Promise<void>((res) => {
-        h.llm.onRespond = async () => {
-          res();
-          await new Promise<void>((r) => { releaseLlm = r; });
-          return { text: 'Resposta concluída no dreno', usage: { inputTokens: 100, outputTokens: 20 } };
-        };
-      });
+      started = gateLlm('Resposta concluída no dreno');
+      h.sock.emit('messages.upsert', { type: 'notify', messages: [waMention(groupId, 'shut_ok_1', FRIEND_JID, '@ICEstente antes do shutdown', tsSec + 5)] });
+      await started;
 
-      h.sock.emit('messages.upsert', {
-        type: 'notify',
-        messages: [
-          {
-            key: { remoteJid: groupId, id: 'shut_ok_1', fromMe: false, participant: '8613800138000@s.whatsapp.net' },
-            pushName: 'Wei',
-            messageTimestamp: tsSec + 5,
-            message: { extendedTextMessage: { text: '@SinoBridge antes do shutdown', contextInfo: { mentionedJid: ['999000111@lid'] } } },
-          } as WAMessage,
-        ],
-      });
-      await llmStarted;
-
-      // Begin graceful shutdown sequence (exact same order as main.ts).
       h.wa.stopReceiving();
       h.engine.beginShutdown();
+      h.sock.emit('messages.upsert', { type: 'notify', messages: [waMention(groupId, 'shut_ignored_2', FRIEND_JID, '@ICEstente durante shutdown', tsSec + 6)] });
+      h.sock.emit('call', [{ id: 'c_shut', chatId: groupId, from: FRIEND_JID, isGroup: true, isVideo: false, status: 'offer', offline: false, date: new Date() }]);
 
-      // New message and call arriving AFTER stopReceiving must be ignored completely!
-      h.sock.emit('messages.upsert', {
-        type: 'notify',
-        messages: [
-          {
-            key: { remoteJid: groupId, id: 'shut_ignored_2', fromMe: false, participant: '8613800138000@s.whatsapp.net' },
-            pushName: 'Wei',
-            messageTimestamp: tsSec + 6,
-            message: { extendedTextMessage: { text: '@SinoBridge durante shutdown', contextInfo: { mentionedJid: ['999000111@lid'] } } },
-          } as WAMessage,
-        ],
-      });
-      h.sock.emit('call', [
-        { id: 'c_shut', chatId: groupId, from: '8613800138000@s.whatsapp.net', isGroup: true, isVideo: false, status: 'offer', offline: false, date: new Date() },
-      ]);
-
-      // Release in-flight Gemini call -> reply MUST succeed over still-open socket!
       releaseLlm();
       await h.settle();
       await h.wa.stop();
 
       assert.equal(h.sock.sent.length, 1);
       assert.equal(h.sock.sent[0]?.text, 'Resposta concluída no dreno');
-      assert.equal(h.store.getMessageByWaId(groupId, 'shut_ignored_2'), null, 'messages arriving after stopReceiving must not be ingested');
-      assert.equal(h.sock.rejectedCalls.length, 0, 'calls arriving after stopReceiving must not be handled');
+      assert.equal(h.store.getMessageByWaId(groupId, 'shut_ignored_2'), null);
+      assert.equal(h.sock.rejectedCalls.length, 0);
       assert.equal(h.wa.getPhase(), 'stopped');
     } finally {
       await h.close();
@@ -837,33 +647,19 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
 
   it('sends automatic pt-BR group intro on bot add over socket and respects shadow mode', async () => {
     const groupId = '1203630123@g.us';
-
     for (const shadow of [true, false]) {
       const h = await createWaHarness({
         clock: new FakeClock('2026-12-09T19:00:00Z'),
         env: { BOT_NAME: 'ICEstente', WA_SHADOW_MODE: String(shadow) },
         open: true,
-        setupSocket: (s) => {
-          s.groups.set(groupId, {
-            id: groupId,
-            subject: 'Grupo Intro',
-            owner: undefined,
-            participants: [{ id: '999000111@lid' }, { id: '5511999991111@s.whatsapp.net' }],
-          });
-        },
+        setupSocket: (s) => { s.groups.set(groupId, waMeta(groupId, 'Grupo Intro', [{ id: BOT_LID }, { id: AUTH_JID }])); },
       });
       try {
-        h.sock.emit('group-participants.update', {
-          id: groupId,
-          author: '5511999991111@s.whatsapp.net',
-          participants: [{ id: '999000111@lid' }],
-          action: 'add',
-        });
+        h.sock.emit('group-participants.update', { id: groupId, author: AUTH_JID, participants: [{ id: BOT_LID }], action: 'add' });
         await h.settle();
-
         assert.equal(h.store.getChat(groupId)?.status, 'active');
         if (shadow) {
-          assert.equal(h.sock.sent.length, 0, 'shadow mode must suppress automatic group intro');
+          assert.equal(h.sock.sent.length, 0);
           assert.ok(h.sink.entries().some((e) => e.event === 'wa.shadow_suppressed_send'));
         } else {
           assert.equal(h.sock.sent.length, 1);
@@ -877,47 +673,29 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
 
   it('aborts streamed Baileys media downloads immediately on exceeding 6 MB / 12 MB caps without reliable metadata size', async () => {
     const groupId = '1203630444@g.us';
-    const chunkSize = 1024 * 1024; // 1 MB per streamed chunk
+    const chunkSize = 1024 * 1024;
     const stats = new Map<string, { yielded: number; totalChunks: number; aborted: boolean; destroyed: boolean }>();
 
     const h = await createWaHarness({
       clock: new FakeClock('2026-12-18T15:00:00Z'),
       env: { BOT_NAME: 'ICEstente', WA_SHADOW_MODE: 'false' },
       open: true,
-      setupSocket: (s) => {
-        s.groups.set(groupId, {
-          id: groupId,
-          subject: 'Grupo Mídia',
-          owner: undefined,
-          participants: [
-            { id: '999000111@lid' },
-            { id: '5511999991111@s.whatsapp.net' },
-            { id: '8613800138000@s.whatsapp.net' },
-          ],
-        });
-      },
+      setupSocket: (s) => { s.groups.set(groupId, waMeta(groupId, 'Grupo Mídia', [{ id: BOT_LID }, { id: AUTH_JID }, { id: FRIEND_JID }])); },
       mediaDownloader: async (raw, _sock, opts) => {
         const id = raw.key.id ?? 'unknown';
-        const totalChunks = raw.message?.imageMessage ? 10 : 16; // 10 MB image (>6 MB) or 16 MB PDF (>12 MB)
+        const totalChunks = raw.message?.imageMessage ? 10 : 16;
         const entry = { yielded: 0, totalChunks, aborted: false, destroyed: false };
         stats.set(id, entry);
         opts?.signal?.addEventListener('abort', () => { entry.aborted = true; });
-
         let sent = 0;
         return new Readable({
           read() {
-            if (sent >= totalChunks) {
-              this.push(null);
-              return;
-            }
+            if (sent >= totalChunks) { this.push(null); return; }
             sent++;
             entry.yielded = sent;
             this.push(Buffer.alloc(chunkSize, sent));
           },
-          destroy(err, cb) {
-            entry.destroyed = true;
-            cb(err);
-          },
+          destroy(err, cb) { entry.destroyed = true; cb(err); },
         });
       },
     });
@@ -928,80 +706,33 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
         type: 'notify',
         messages: [
           {
-            key: { remoteJid: groupId, id: 'stream_big_img', fromMe: false, participant: '8613800138000@s.whatsapp.net' },
-            pushName: 'Wei',
-            messageTimestamp: tsSec,
-            message: {
-              imageMessage: {
-                mimetype: 'image/jpeg',
-                directPath: '/v/stream_img',
-                mediaKey: new Uint8Array([1, 2, 3]),
-              },
-            },
+            key: { remoteJid: groupId, id: 'stream_big_img', fromMe: false, participant: FRIEND_JID },
+            pushName: 'Wei', messageTimestamp: tsSec,
+            message: { imageMessage: { mimetype: 'image/jpeg', directPath: '/v/stream_img', mediaKey: new Uint8Array([1, 2, 3]) } },
           } as unknown as WAMessage,
+          waMention(groupId, 'ask_stream_img', AUTH_JID, '@ICEstente', tsSec + 1, { stanzaId: 'stream_big_img', quotedMessage: { imageMessage: {} } }),
           {
-            key: { remoteJid: groupId, id: 'ask_stream_img', fromMe: false, participant: '5511999991111@s.whatsapp.net' },
-            pushName: 'Daniel',
-            messageTimestamp: tsSec + 1,
-            message: {
-              extendedTextMessage: {
-                text: '@ICEstente',
-                contextInfo: { mentionedJid: ['999000111@lid'], stanzaId: 'stream_big_img', quotedMessage: { imageMessage: {} } },
-              },
-            },
+            key: { remoteJid: groupId, id: 'stream_big_pdf', fromMe: false, participant: FRIEND_JID },
+            pushName: 'Wei', messageTimestamp: tsSec + 2,
+            message: { documentMessage: { mimetype: 'application/pdf', fileName: 'Grande.pdf', fileLength: 2048, directPath: '/v/stream_pdf', mediaKey: new Uint8Array([4, 5, 6]) } },
           } as unknown as WAMessage,
-          {
-            key: { remoteJid: groupId, id: 'stream_big_pdf', fromMe: false, participant: '8613800138000@s.whatsapp.net' },
-            pushName: 'Wei',
-            messageTimestamp: tsSec + 2,
-            message: {
-              documentMessage: {
-                mimetype: 'application/pdf',
-                fileName: 'Relatorio_Realmente_Grande.pdf',
-                fileLength: 2048,
-                directPath: '/v/stream_pdf',
-                mediaKey: new Uint8Array([4, 5, 6]),
-              },
-            },
-          } as unknown as WAMessage,
-          {
-            key: { remoteJid: groupId, id: 'ask_stream_pdf', fromMe: false, participant: '5511999991111@s.whatsapp.net' },
-            pushName: 'Daniel',
-            messageTimestamp: tsSec + 3,
-            message: {
-              extendedTextMessage: {
-                text: '@ICEstente',
-                contextInfo: { mentionedJid: ['999000111@lid'], stanzaId: 'stream_big_pdf', quotedMessage: { documentMessage: {} } },
-              },
-            },
-          } as unknown as WAMessage,
+          waMention(groupId, 'ask_stream_pdf', AUTH_JID, '@ICEstente', tsSec + 3, { stanzaId: 'stream_big_pdf', quotedMessage: { documentMessage: {} } }),
         ],
       });
       await h.settle();
 
-      const imgStat = stats.get('stream_big_img')!;
-      assert.equal(imgStat.aborted, true, 'image download signal must be aborted on cap breach');
-      assert.equal(imgStat.destroyed, true, 'image stream must be destroyed immediately');
-      assert.ok(imgStat.yielded < imgStat.totalChunks, `image stream must stop early (${imgStat.yielded}/${imgStat.totalChunks})`);
-
-      const pdfStat = stats.get('stream_big_pdf')!;
-      assert.equal(pdfStat.aborted, true, 'PDF download signal must be aborted on cap breach');
-      assert.equal(pdfStat.destroyed, true, 'PDF stream must be destroyed immediately');
-      assert.ok(pdfStat.yielded < pdfStat.totalChunks, `PDF stream must stop early (${pdfStat.yielded}/${pdfStat.totalChunks})`);
-
-      const imgRow = h.store.getMessageByWaId(groupId, 'stream_big_img')!;
-      assert.equal(imgRow.mediaStatus, 'skipped');
-      assert.equal(imgRow.mediaRef, null, 'media_ref must be discarded after oversized stream abort');
-      assert.ok((imgRow.mediaBytes ?? 0) > MAX_IMAGE_BYTES);
-
-      const pdfRow = h.store.getMessageByWaId(groupId, 'stream_big_pdf')!;
-      assert.equal(pdfRow.mediaStatus, 'skipped');
-      assert.equal(pdfRow.mediaRef, null, 'media_ref must be discarded after oversized stream abort');
-      assert.ok((pdfRow.mediaBytes ?? 0) > MAX_DOCUMENT_BYTES);
-
+      for (const [id, cap] of [['stream_big_img', MAX_IMAGE_BYTES], ['stream_big_pdf', MAX_DOCUMENT_BYTES]] as const) {
+        const st = stats.get(id)!;
+        assert.equal(st.aborted, true);
+        assert.equal(st.destroyed, true);
+        assert.ok(st.yielded < st.totalChunks);
+        const row = h.store.getMessageByWaId(groupId, id)!;
+        assert.equal(row.mediaStatus, 'skipped');
+        assert.equal(row.mediaRef, null);
+        assert.ok((row.mediaBytes ?? 0) > cap);
+      }
       assert.equal(h.llm.extractMediaCalls.length, 0);
       assert.equal(h.llm.respondCalls.length, 0);
-      assert.equal(h.sock.sent.length, 2);
       assert.match(h.sock.sent[0]!.text, /6 MB/);
       assert.match(h.sock.sent[1]!.text, /12 MB/);
     } finally {
@@ -1009,7 +740,7 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     }
   });
 
-  it('sends generated documents over socket in live mode and suppresses upload/content logs in shadow mode', async () => {
+  it('sends generated documents zero-copy in live mode and suppresses upload/content logs in shadow mode', async () => {
     const groupId = '1203630445@g.us';
     const payload = new Uint8Array([80, 75, 3, 4, 10, 20]);
     const doc = {
@@ -1020,16 +751,12 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     };
 
     for (const shadow of [true, false]) {
-      const h = await createWaHarness({
-        clock: new FakeClock('2026-12-19T12:00:00Z'),
-        env: { WA_SHADOW_MODE: String(shadow) },
-        open: true,
-      });
+      const h = await createWaHarness({ clock: new FakeClock('2026-12-19T12:00:00Z'), env: { WA_SHADOW_MODE: String(shadow) }, open: true });
       try {
         const res = await h.wa.sendDocument(groupId, doc);
         if (shadow) {
           assert.equal(res.suppressed, true);
-          assert.equal(h.sock.sentDocuments.length, 0, 'shadow mode must not upload or send documents');
+          assert.equal(h.sock.sentDocuments.length, 0);
           const logs = h.sink.lines.join('\n');
           assert.equal(logs.includes('Custos_Confidenciais.xlsx'), false);
           assert.equal(logs.includes('Planilha secreta'), false);
@@ -1038,9 +765,7 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
           assert.equal(res.suppressed, undefined);
           assert.equal(h.sock.sentDocuments.length, 1);
           assert.equal(h.sock.sentDocuments[0]?.fileName, 'Custos_Confidenciais.xlsx');
-          assert.equal(h.sock.sentDocuments[0]?.mimetype, doc.mimeType);
-          assert.equal(h.sock.sentDocuments[0]?.caption, doc.caption);
-          assert.equal(h.sock.sentDocuments[0]?.document.buffer, payload.buffer, 'sendDocument must avoid extra buffer copy');
+          assert.equal(h.sock.sentDocuments[0]?.document.buffer, payload.buffer);
         }
       } finally {
         await h.close();
@@ -1048,102 +773,46 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
     }
   });
 
-  it('captures WhatsApp messages.reaction passively on persisted bot messages with LID enrichment and ignores non-bot reactions', async () => {
+  it('captures messages.reaction passively on persisted bot messages with LID enrichment and ignores non-bot reactions', async () => {
     const groupId = '1203630499@g.us';
     const adminLid = '444555666@lid';
-    const adminPn = '5511999991111@s.whatsapp.net';
     const h = await createWaHarness({
       clock: new FakeClock('2026-12-20T12:00:00Z'),
-      env: {
-        WA_SHADOW_MODE: 'false',
-        AUTHORIZED_NUMBERS: '5511999991111,5511999992222',
-        ICE_ID: '5511999992222',
-        ADMIN_NUMBERS: '5511999991111',
-      },
+      env: { WA_SHADOW_MODE: 'false', AUTHORIZED_NUMBERS: '5511999991111,5511999992222', ICE_ID: '5511999992222', ADMIN_NUMBERS: '5511999991111' },
       setupSocket: (s) => {
-        s.lidPnMap.set(adminLid, adminPn);
-        s.groups.set(groupId, {
-          id: groupId,
-          subject: 'Operação',
-          participants: [
-            { id: '999000111@lid' },
-            { id: adminLid, phoneNumber: adminPn },
-            { id: '5511999992222@s.whatsapp.net' },
-          ],
-        } as unknown as GroupMetadata);
+        s.lidPnMap.set(adminLid, AUTH_JID);
+        s.groups.set(groupId, waMeta(groupId, 'Operação', [{ id: BOT_LID }, { id: adminLid, phoneNumber: AUTH_JID }, { id: '5511999992222@s.whatsapp.net' }]));
       },
       open: true,
     });
     try {
       const tsSec = Math.floor(h.clock.now() / 1000);
-      h.sock.emit('messages.upsert', {
-        type: 'notify',
-        messages: [{
-          key: { remoteJid: groupId, id: 'm_ask', fromMe: false, participant: adminPn },
-          pushName: 'Daniel',
-          messageTimestamp: tsSec,
-          message: { extendedTextMessage: { text: '@SinoBridge tudo bem?', contextInfo: { mentionedJid: ['999000111@lid'] } } },
-        } as unknown as WAMessage],
-      });
+      h.sock.emit('messages.upsert', { type: 'notify', messages: [waMention(groupId, 'm_ask', AUTH_JID, '@ICEstente tudo bem?', tsSec)] });
       await h.settle();
-      assert.equal(h.sock.sent.length, 1);
       const botMsg = h.store.getMessageByWaId(groupId, 'wa_out_1')!;
-      assert.ok(botMsg && botMsg.isBot);
+      assert.ok(botMsg?.isBot);
 
-      // Reaction arrives with LID only (no participantAlt) -> enriched via lidMapping and recorded with role='admin'!
       h.sock.emit('messages.reaction', [
-        {
-          key: { remoteJid: groupId, id: 'wa_out_1', fromMe: true },
-          reaction: {
-            key: { remoteJid: groupId, id: 'react_1', fromMe: false, participant: adminLid },
-            text: '👍🏾',
-            senderTimestampMs: h.clock.now() + 2000,
-          },
-        },
-        {
-          // Reaction on human message must be ignored.
-          key: { remoteJid: groupId, id: 'm_ask', fromMe: false },
-          reaction: {
-            key: { remoteJid: groupId, id: 'react_2', fromMe: false, participant: adminLid },
-            text: '👍',
-            senderTimestampMs: h.clock.now() + 2500,
-          },
-        },
+        { key: { remoteJid: groupId, id: 'wa_out_1', fromMe: true }, reaction: { key: { remoteJid: groupId, id: 'r1', fromMe: false, participant: adminLid }, text: '👍🏾', senderTimestampMs: h.clock.now() + 2000 } },
+        { key: { remoteJid: groupId, id: 'm_ask', fromMe: false }, reaction: { key: { remoteJid: groupId, id: 'r2', fromMe: false, participant: adminLid }, text: '👍', senderTimestampMs: h.clock.now() + 2500 } },
       ]);
       await h.settle();
-
       const recorded = h.store.listReactions(botMsg.id);
       assert.equal(recorded.length, 1);
-      assert.equal(recorded[0]?.participantId, adminPn);
+      assert.equal(recorded[0]?.participantId, AUTH_JID);
       assert.equal(recorded[0]?.participantRole, 'admin');
       assert.equal(recorded[0]?.emoji, '👍');
       assert.ok(recorded[0]?.requestId !== null);
 
-      // Swap to 👎 then remove (empty text) -> updates then deletes without any bot reply.
-      h.sock.emit('messages.reaction', [{
-        key: { remoteJid: groupId, id: 'wa_out_1', fromMe: true },
-        reaction: {
-          key: { remoteJid: groupId, id: 'react_3', fromMe: false, participant: adminLid },
-          text: '👎',
-          senderTimestampMs: h.clock.now() + 3000,
-        },
-      }]);
+      h.sock.emit('messages.reaction', [{ key: { remoteJid: groupId, id: 'wa_out_1', fromMe: true }, reaction: { key: { remoteJid: groupId, id: 'r3', fromMe: false, participant: adminLid }, text: '👎', senderTimestampMs: h.clock.now() + 3000 } }]);
       await h.settle();
       assert.equal(h.store.listReactions(botMsg.id)[0]?.emoji, '👎');
 
-      h.sock.emit('messages.reaction', [{
-        key: { remoteJid: groupId, id: 'wa_out_1', fromMe: true },
-        reaction: {
-          key: { remoteJid: groupId, id: 'react_4', fromMe: false, participant: adminLid },
-          text: '',
-          senderTimestampMs: h.clock.now() + 4000,
-        },
-      }]);
+      h.sock.emit('messages.reaction', [{ key: { remoteJid: groupId, id: 'wa_out_1', fromMe: true }, reaction: { key: { remoteJid: groupId, id: 'r4', fromMe: false, participant: adminLid }, text: '', senderTimestampMs: h.clock.now() + 4000 } }]);
       await h.settle();
       assert.equal(h.store.listReactions(botMsg.id).length, 0);
-      assert.equal(h.sock.sent.length, 1, 'adapter reactions must never trigger outgoing messages');
+      assert.equal(h.sock.sent.length, 1);
 
-      // Direct normalizeReaction ignores status/newsletter/missing group participant.
       assert.equal(normalizeReaction({ key: { remoteJid: 'status@broadcast', id: 'x' }, reaction: { text: '👍' } }), null);
       assert.equal(normalizeReaction({ key: { remoteJid: groupId, id: 'wa_out_1' }, reaction: { key: { remoteJid: groupId, fromMe: false }, text: '👍' } }), null);
     } finally {

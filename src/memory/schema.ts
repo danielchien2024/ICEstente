@@ -1,4 +1,4 @@
-// Current conversation schema. Existing v5 databases already have these tables and triggers.
+// Current conversation schema.
 export const SCHEMA_VERSION = 5;
 
 export const SCHEMA = `

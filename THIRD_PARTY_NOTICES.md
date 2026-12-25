@@ -1,15 +1,15 @@
 # Avisos de terceiros (Third-Party Notices)
 
-Este arquivo registra o código e o material de terceiros reutilizados no SinoBridge, com as respectivas licenças.
+Este arquivo registra o código e o material de terceiros reutilizados no ICEstente, com as respectivas licenças.
 
 ## WispBot
 
 - **Projeto:** https://github.com/najibelmokhtari/wispbot
 - **Versão de referência:** commit `6e48097`
 - **Licença:** MIT
-- **Uso no SinoBridge:** referência arquitetural e reaproveitamento seletivo de padrões de normalização de mensagens, reconexão e detecção offline do Baileys (reescritos em TypeScript para Baileys v7).
+- **Uso no ICEstente:** referência arquitetural e reaproveitamento seletivo de padrões de normalização de mensagens, reconexão e detecção offline do Baileys (reescritos em TypeScript para Baileys v7).
 
-| Arquivo SinoBridge | Origem WispBot | Tipo de uso |
+| Arquivo ICEstente | Origem WispBot | Tipo de uso |
 |---|---|---|
 | `src/whatsapp/normalize.ts` | `src/bot.js` (L183–247) | Padrões de extração de texto, mídia, citação e mapeamento de tipos adaptados para Baileys v7 |
 | `src/whatsapp/baileys-adapter.ts` | `src/bot.js` (L623–664, L987–1267) | Padrões de espera exponencial na reconexão, detecção de mensagens offline e coleta de LIDs (sem autoatualização) |

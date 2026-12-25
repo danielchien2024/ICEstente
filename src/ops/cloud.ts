@@ -22,12 +22,12 @@ export async function publish(archive?: string, request: typeof fetch = fetch) {
     body = await openAsBlob(archive, { type: 'application/gzip' });
     headers.set('x-goog-if-generation-match', '0');
     const name = new Date().toISOString().replaceAll(':', '-');
-    url = `https://storage.googleapis.com/${project}-sinobridge/daily/${name}.tar.gz`;
+    url = `https://storage.googleapis.com/${project}-icestente/daily/${name}.tar.gz`;
   } else {
     headers.set('Content-Type', 'application/json');
     url = `https://monitoring.googleapis.com/v3/projects/${project}/timeSeries`;
     body = JSON.stringify({ timeSeries: [{
-      metric: { type: 'custom.googleapis.com/sinobridge/healthy' },
+      metric: { type: 'custom.googleapis.com/icestente/healthy' },
       resource: { type: 'global', labels: { project_id: project } },
       points: [{ interval: { endTime: new Date().toISOString() }, value: { int64Value: '1' } }],
     }] });

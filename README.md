@@ -40,7 +40,7 @@ Crie `.env` a partir de [`.env.example`](.env.example) somente na primeira insta
 
 ## Hospedagem contínua
 
-O [guia de implantação](deploy/README.md) cobre provisionamento no Google Cloud, transferência segura, backup, alertas, atualizações e reversão. Uma única VM mantém a sessão e os bancos SQLite mesmo com o computador de origem desligado. O serviço lê o `.env` da VM. Confira o [roteiro de validação conjunta](ROADMAP.md) e obtenha confirmação antes de habilitar envios no piloto.
+O [guia de implantação](deploy/README.md) cobre provisionamento no Google Cloud, transferência segura, backup, alertas, atualizações e reversão. Uma única VM mantém a sessão e os bancos SQLite mesmo com o computador de origem desligado. O serviço lê o `.env` da VM. Confira os [critérios permanentes de operação](ROADMAP.md) antes de alterar parâmetros em produção.
 
 ## Operação local
 
@@ -55,14 +55,14 @@ Os logs JSON omitem o conteúdo por padrão. Para inspeção local autorizada, `
 
 ## Dados e continuidade
 
-`DATA_DIR` aponta para o diretório local. Os padrões são `%LOCALAPPDATA%\SinoBridge` no Windows, `$XDG_DATA_HOME/sinobridge` ou `~/.local/share/sinobridge` no Linux e `~/Library/Application Support/SinoBridge` no macOS.
+`DATA_DIR` aponta para o diretório local. Os padrões são `%LOCALAPPDATA%\ICEstente` no Windows, `$XDG_DATA_HOME/icestente` ou `~/.local/share/icestente` no Linux e `~/Library/Application Support/ICEstente` no macOS.
 
 | Arquivo | Conteúdo a proteger |
 | --- | --- |
-| `sinobridge.db` | Conversas, transcrições, identidades, solicitações, notas e fontes |
+| `icestente.db` | Conversas, transcrições, extrações, identidades, solicitações, reações, tarefas, agendamentos, notas e fontes |
 | `budget.db` | Histórico financeiro e reservas. Necessário para preservar o saldo ao reinstalar ou trocar de diretório |
 | `wa-session.db` | Credenciais e chaves do WhatsApp para reutilizar o pareamento |
 
-Faça cópias consistentes com o processo encerrado, incluindo arquivos auxiliares do SQLite que ainda existam. Proteja também o `.env`. **Antes da limpeza de desenvolvimento**, preserve os lançamentos financeiros detalhados dos bancos antigos conforme o [guia de transferência](deploy/README.md). A inicialização não importa saldos de outros arquivos.
+Faça cópias consistentes com o processo encerrado, incluindo arquivos auxiliares do SQLite que ainda existam. Proteja também o `.env`. A inicialização não importa saldos de outros arquivos.
 
-Consulte a [arquitetura](ARCHITECTURE.md) e os [critérios de aceite](ROADMAP.md). Projeto privado (`UNLICENSED`). Atribuição e licença do WispBot em [avisos de terceiros](THIRD_PARTY_NOTICES.md).
+Consulte a [arquitetura](ARCHITECTURE.md) e os [critérios permanentes de operação](ROADMAP.md). Projeto privado (`UNLICENSED`). Atribuição e licença do WispBot em [avisos de terceiros](THIRD_PARTY_NOTICES.md).

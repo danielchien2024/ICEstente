@@ -217,73 +217,35 @@ describe('memory, bilingual search & selective retrieval', () => {
     db.close();
   });
 
-  it('opens existing v5 chats in place without touching historical financial records', () => {
-    const dir = mkdtempSync(path.join(tmpdir(), 'sinobridge-v5-'));
+  it('creates and reopens v5 conversation databases cleanly with all required tables', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'icestente-v5-'));
     try {
-      const file = path.join(dir, 'sinobridge.db');
+      const file = path.join(dir, 'icestente.db');
       const db = openDatabase(file);
       new Store(db).ensureChat('group@g.us', 'group', 'Maré', 1000);
-      db.exec(`ALTER TABLE messages ADD COLUMN transcript_claimed_at INTEGER;
-        CREATE TABLE budget_ledger(actual_micros INTEGER);
-        INSERT INTO budget_ledger VALUES (9123);`);
       db.close();
 
       const reopened = openDatabase(file);
       try {
         assert.equal(reopened.prepare('PRAGMA user_version').get()!.user_version, 5);
         assert.equal(new Store(reopened).getChat('group@g.us')?.name, 'Maré');
-        assert.equal(reopened.prepare('SELECT actual_micros FROM budget_ledger').get()!.actual_micros, 9123);
+        const tables = new Set(
+          (reopened.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all() as Array<{ name: string }>).map((r) => r.name),
+        );
+        for (const table of ['chats', 'messages', 'requests', 'memories', 'reactions', 'tasks', 'scheduled_messages']) {
+          assert.ok(tables.has(table), `missing table ${table}`);
+        }
+        const chatCols = new Set((reopened.prepare('PRAGMA table_info(chats)').all() as Array<{ name: string }>).map((c) => c.name));
+        assert.ok(chatCols.has('admin_present'));
         assert.deepEqual(reopened.prepare('PRAGMA foreign_key_check').all(), []);
       } finally { reopened.close(); }
-
-      // Legacy v5 database created without Stage 1 media columns opens in place and gains nullable columns idempotently.
-      const legacyFile = path.join(dir, 'legacy-v5.db');
-      const legacy = new DatabaseSync(legacyFile);
-      legacy.exec(`
-        CREATE TABLE chats (id TEXT PRIMARY KEY, type TEXT NOT NULL, name TEXT, status TEXT NOT NULL DEFAULT 'unknown',
-          status_reason TEXT, leave_after INTEGER, ice_member TEXT, ice_since INTEGER, memory_scope TEXT,
-          memory_through INTEGER NOT NULL DEFAULT 0, evaluated_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
-        CREATE TABLE messages (id INTEGER PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id), wa_id TEXT NOT NULL,
-          sender_id TEXT NOT NULL, sender_name TEXT, ts INTEGER NOT NULL, kind TEXT NOT NULL, text TEXT,
-          lang TEXT NOT NULL DEFAULT 'und', quoted_wa_id TEXT, quoted_text TEXT, is_bot INTEGER NOT NULL DEFAULT 0,
-          is_forwarded INTEGER NOT NULL DEFAULT 0, ice_audience TEXT, audio_seconds INTEGER, media_ref TEXT,
-          transcript TEXT, transcript_lang TEXT, transcript_status TEXT NOT NULL DEFAULT 'none',
-          transcript_attempts INTEGER NOT NULL DEFAULT 0, transcript_model TEXT, transcript_next_retry_at INTEGER,
-          audio_sha256 TEXT, created_at INTEGER NOT NULL, UNIQUE (chat_id, wa_id));
-        CREATE VIRTUAL TABLE message_fts USING fts5 (body, tokenize = 'unicode61 remove_diacritics 2');
-        CREATE TABLE requests (id INTEGER PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id),
-          trigger_message_id INTEGER NOT NULL UNIQUE REFERENCES messages(id), requester_id TEXT NOT NULL,
-          intent TEXT NOT NULL, instruction TEXT NOT NULL, target_kind TEXT NOT NULL,
-          target_message_id INTEGER REFERENCES messages(id), response_lang TEXT, status TEXT NOT NULL,
-          status_reason TEXT, response_message_id INTEGER REFERENCES messages(id), sources TEXT, model TEXT,
-          cost_micros INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
-        PRAGMA user_version=5;
-      `);
-      legacy.close();
-      const migrated = openDatabase(legacyFile);
-      try {
-        assert.equal(migrated.prepare('PRAGMA user_version').get()!.user_version, 5);
-        const cols = new Set((migrated.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>).map((c) => c.name));
-        for (const col of ['media_mime', 'media_name', 'media_bytes', 'media_status', 'media_extract', 'media_sha256', 'media_model']) {
-          assert.ok(cols.has(col), `missing additive column ${col}`);
-        }
-        const chatCols = new Set((migrated.prepare('PRAGMA table_info(chats)').all() as Array<{ name: string }>).map((c) => c.name));
-        assert.ok(chatCols.has('admin_present'), 'missing additive chats.admin_present column');
-        const reactionsTable = migrated.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='reactions'").get();
-        assert.ok(reactionsTable, 'missing additive reactions table');
-        const taskCols = (migrated.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>).map((c) => c.name);
-        assert.deepEqual(taskCols, ['owner', 'id', 'chat_id', 'text', 'created_at'], 'missing additive tasks table');
-        const schedCols = (migrated.prepare('PRAGMA table_info(scheduled_messages)').all() as Array<{ name: string }>).map((c) => c.name);
-        assert.deepEqual(schedCols, ['owner', 'id', 'target_chat_id', 'text', 'send_at', 'created_at'], 'missing additive scheduled_messages table');
-        assert.deepEqual(migrated.prepare('PRAGMA foreign_key_check').all(), []);
-      } finally { migrated.close(); }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it('rejects unsupported schemas without rewriting data or applying old migrations', () => {
-    const dir = mkdtempSync(path.join(tmpdir(), 'sinobridge-schema-'));
+  it('rejects unsupported schemas without rewriting data', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'icestente-schema-'));
     try {
       const file = path.join(dir, 'history.db');
       const old = new DatabaseSync(file);

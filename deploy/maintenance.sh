@@ -2,10 +2,10 @@
 # Run as the service user in StateDirectory, one job at a time.
 set -euo pipefail
 umask 077
-node=/opt/sinobridge/current/node/bin/node
-ops=/opt/sinobridge/current/src/ops
-heartbeat=/run/sinobridge/heartbeat
-[[ $PWD == /var/lib/sinobridge ]] || exit 1
+node=/opt/icestente/current/node/bin/node
+ops=/opt/icestente/current/src/ops
+heartbeat=/run/icestente/heartbeat
+[[ $PWD == /var/lib/icestente ]] || exit 1
 
 recent() {
   [[ -f $1 ]] && (( $(date +%s) - $(stat -c %Y "$1") < $2 ))
@@ -19,7 +19,7 @@ if [[ -e snapshot.ready || -L snapshot.ready ]]; then
     exit 1
   fi
   trap 'rm -f snapshot.tar.gz' EXIT
-  tar -cf - -C snapshot.ready sinobridge.db wa-session.db budget.db | gzip -1 > snapshot.tar.gz
+  tar -cf - -C snapshot.ready icestente.db wa-session.db budget.db | gzip -1 > snapshot.tar.gz
   "$node" "$ops/cloud.ts" snapshot.tar.gz
   touch -r snapshot.ready/budget.db last-backup
   printf '{"event":"backup.uploaded","bytes":%s}\n' "$(stat -c %s snapshot.tar.gz)"

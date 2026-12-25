@@ -1,4 +1,4 @@
-import { closeSync, existsSync, mkdirSync, openSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { loadConfig } from '../config.ts';
@@ -6,7 +6,7 @@ import { openDatabase } from '../memory/database.ts';
 import { Store } from '../memory/store.ts';
 import { SCHEMA_VERSION } from '../memory/schema.ts';
 
-const files = ['sinobridge.db', 'wa-session.db', 'budget.db'] as const;
+const files = ['icestente.db', 'wa-session.db', 'budget.db'] as const;
 
 function inspect<T>(file: string, read: (db: DatabaseSync) => T): T {
   const db = new DatabaseSync(file, { readOnly: true });
@@ -18,10 +18,13 @@ export function verifyState(dir: string) {
   for (const name of files) {
     inspect(path.join(dir, name), db => {
       if (db.prepare('PRAGMA quick_check').get()?.quick_check !== 'ok') throw new Error('SQLite check failed: ' + name);
-      if (name === 'sinobridge.db') {
+      if (name === 'icestente.db') {
         if (db.prepare('PRAGMA user_version').get()?.user_version !== SCHEMA_VERSION ||
             db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Invalid conversation database');
         db.prepare('SELECT cursor, wanted, notes FROM memories LIMIT 0').get();
+        db.prepare('SELECT owner, id FROM tasks LIMIT 0').get();
+        db.prepare('SELECT owner, id, send_at FROM scheduled_messages LIMIT 0').get();
+        db.prepare('SELECT message_id, emoji FROM reactions LIMIT 0').get();
       } else if (name === 'wa-session.db') {
         const row = db.prepare("SELECT json_extract(value, '$.me.id') AS id FROM creds WHERE key='__creds__'").get();
         if (!row?.id || !db.prepare('SELECT 1 FROM signal_keys LIMIT 1').get()) throw new Error('Missing paired session');
@@ -41,20 +44,6 @@ export async function snapshot(dir: string, conversations: DatabaseSync, session
   }
 }
 
-/** Keep historical detail outside the deployable state. The monthly totals already live in budget.db. */
-function archiveLedger(file: string, destination: string) {
-  if (!existsSync(file)) return;
-  inspect(file, db => {
-    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='budget_ledger'").get()) return;
-    const fd = openSync(path.join(destination, path.basename(file) + '.jsonl'), 'wx', 0o600);
-    try {
-      for (const entry of db.prepare('SELECT * FROM budget_ledger ORDER BY id').iterate()) {
-        writeFileSync(fd, JSON.stringify(entry) + '\n');
-      }
-    } finally { closeSync(fd); }
-  });
-}
-
 /** Run with the source stopped. Always create a new destination, never reset the original. */
 export async function exportState(source: string, destination: string, fresh: boolean) {
   const expected = verifyState(source);
@@ -63,7 +52,7 @@ export async function exportState(source: string, destination: string, fresh: bo
   mkdirSync(runtime, { mode: 0o700 });
   for (const name of files) {
     const target = path.join(runtime, name);
-    if (fresh && name === 'sinobridge.db') {
+    if (fresh && name === 'icestente.db') {
       const db = openDatabase(target);
       const now = Date.now();
       try { new Store(db).setKv('history_start_ms', String(now), now); } finally { db.close(); }
@@ -74,9 +63,6 @@ export async function exportState(source: string, destination: string, fresh: bo
   }
   const totals = verifyState(runtime);
   if (JSON.stringify(totals) !== JSON.stringify(expected)) throw new Error('Billing totals changed during export');
-  for (const name of ['sinobridge.db', 'phase2-eval.db', 'phase2-sandbox.db', 'phase4-memory-eval.db']) {
-    archiveLedger(path.join(source, name), destination);
-  }
   return totals;
 }
 

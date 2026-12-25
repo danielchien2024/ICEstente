@@ -10,9 +10,9 @@ describe('config', () => {
     assert.equal(cfg.unauthorizedGroupAction, 'leave');
     assert.equal(cfg.rejectCalls, true);
     assert.equal(cfg.logMessageContent, false);
-    assert.equal(cfg.budgetDbPath, '/home/alice/.local/share/sinobridge/budget.db');
-    assert.equal(cfg.wa.sessionDbPath, '/home/alice/.local/share/sinobridge/wa-session.db');
-    assert.equal(cfg.dbPath, '/home/alice/.local/share/sinobridge/sinobridge.db');
+    assert.equal(cfg.budgetDbPath, '/home/alice/.local/share/icestente/budget.db');
+    assert.equal(cfg.wa.sessionDbPath, '/home/alice/.local/share/icestente/wa-session.db');
+    assert.equal(cfg.dbPath, '/home/alice/.local/share/icestente/icestente.db');
     assert.equal(cfg.forwardBatchWindowMs, 2500);
     assert.equal(cfg.monthlyBudgetUsd, 100);
   });
@@ -20,14 +20,14 @@ describe('config', () => {
   it('resolves portable DATA_DIR outside OneDrive on Windows and XDG on Linux', () => {
     assert.equal(
       defaultDataDir({ LOCALAPPDATA: 'C:\\Users\\daniel\\AppData\\Local' }, 'win32', 'C:\\Users\\daniel'),
-      'C:\\Users\\daniel\\AppData\\Local\\SinoBridge',
+      'C:\\Users\\daniel\\AppData\\Local\\ICEstente',
     );
     assert.equal(
       defaultDataDir({}, 'win32', 'C:\\Users\\daniel'),
-      'C:\\Users\\daniel\\AppData\\Local\\SinoBridge',
+      'C:\\Users\\daniel\\AppData\\Local\\ICEstente',
     );
-    assert.equal(defaultDataDir({ XDG_DATA_HOME: '/var/lib/sb' }, 'linux', '/home/u'), '/var/lib/sb/sinobridge');
-    assert.equal(defaultDataDir({}, 'darwin', '/Users/u'), '/Users/u/Library/Application Support/SinoBridge');
+    assert.equal(defaultDataDir({ XDG_DATA_HOME: '/var/lib/ice' }, 'linux', '/home/u'), '/var/lib/ice/icestente');
+    assert.equal(defaultDataDir({}, 'darwin', '/Users/u'), '/Users/u/Library/Application Support/ICEstente');
   });
 
   it('parses phone numbers, LIDs, and the authorized ICE identity', () => {

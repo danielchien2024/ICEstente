@@ -1,4 +1,4 @@
-# Contrato Permanente do Revisor Técnico — SinoBridge
+# Contrato Permanente do Revisor Técnico — ICEstente
 
 ## 1. Regra de ouro (repositório somente leitura)
 - **Nunca editar arquivos do repositório:** código (`src/`), documentação, `deploy/` ou `test/` (exceto `docs/revisor.md` quando solicitado explicitamente pelo proprietário).

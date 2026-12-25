@@ -1,15 +1,14 @@
-import { loadConfig, type Config } from '../src/config.ts';
-import { createLogger } from '../src/ops/logger.ts';
+import { ICEstenteEngine } from '../src/app/engine.ts';
 import {
   MediaTooLargeError,
   type Clock,
   type ConsolidateInput,
   type ExtractMediaInput,
   type ExtractMediaOutput,
-  type MemoryNote,
   type GroupInfo,
   type LlmPort,
   type Logger,
+  type MemoryNote,
   type OutboundDocument,
   type RespondInput,
   type RespondOutput,
@@ -19,8 +18,20 @@ import {
   type TranscribeOutput,
   type WhatsAppPort,
 } from '../src/app/ports.ts';
+import { BudgetLedger } from '../src/budget/ledger.ts';
+import { loadConfig, type Config } from '../src/config.ts';
 import type { BotIdentity } from '../src/domain/interaction.ts';
-import type { PersonRef } from '../src/domain/types.ts';
+import type { InboundMessage, PersonRef } from '../src/domain/types.ts';
+import { openDatabase } from '../src/memory/database.ts';
+import { Store } from '../src/memory/store.ts';
+import { createLogger } from '../src/ops/logger.ts';
+
+export const BOT_JID = '5511900000000@s.whatsapp.net';
+export const BOT_LID = '999000111@lid';
+export const AUTH_JID = '5511999991111@s.whatsapp.net';
+export const ICE_JID = '5511999992222@s.whatsapp.net';
+export const FRIEND_JID = '8613800138000@s.whatsapp.net';
+export const DEFAULT_GROUP_ID = '1203630100@g.us';
 
 export class FakeClock implements Clock {
   private current: number;
@@ -56,8 +67,8 @@ export class FakeLogSink {
 
 export class FakeWhatsApp implements WhatsAppPort {
   bot: BotIdentity = {
-    ids: new Set(['5511900000000@s.whatsapp.net', '999000111@lid']),
-    name: 'SinoBridge',
+    ids: new Set([BOT_JID, BOT_LID]),
+    name: 'ICEstente',
   };
   readonly groups = new Map<string, PersonRef[] | null>();
   readonly groupNames = new Map<string, string>();
@@ -143,15 +154,12 @@ export class FakeWhatsApp implements WhatsAppPort {
 export class FakeLlm implements LlmPort {
   readonly transcribeCalls: TranscribeInput[] = [];
   readonly consolidateCalls: ConsolidateInput[] = [];
-  onConsolidate: (input: ConsolidateInput) => Promise<{ notes: MemoryNote[] | null; usage: { inputTokens: number; outputTokens: number } }> =
-    async () => ({ notes: null, usage: { inputTokens: 100, outputTokens: 20 } });
-  consolidate(input: ConsolidateInput) {
-    this.consolidateCalls.push(input);
-    return this.onConsolidate(input);
-  }
   readonly extractMediaCalls: ExtractMediaInput[] = [];
   readonly selectMediaCalls: SelectMediaInput[] = [];
   readonly respondCalls: RespondInput[] = [];
+
+  onConsolidate: (input: ConsolidateInput) => Promise<{ notes: MemoryNote[] | null; usage: { inputTokens: number; outputTokens: number } }> =
+    async () => ({ notes: null, usage: { inputTokens: 100, outputTokens: 20 } });
 
   onTranscribe: (input: TranscribeInput) => Promise<TranscribeOutput> = async () => ({
     text: 'Transcrição simulada',
@@ -174,6 +182,11 @@ export class FakeLlm implements LlmPort {
     usage: { inputTokens: 500, outputTokens: 80 },
     ...(input.checkMemory ? { shouldConsolidate: true } : {}),
   });
+
+  consolidate(input: ConsolidateInput) {
+    this.consolidateCalls.push(input);
+    return this.onConsolidate(input);
+  }
 
   async transcribe(input: TranscribeInput): Promise<TranscribeOutput> {
     this.transcribeCalls.push(input);
@@ -200,7 +213,7 @@ export function makeTestConfig(envOverrides: Record<string, string | undefined> 
   return loadConfig(
     {
       NODE_ENV: 'test',
-      BOT_NAME: 'SinoBridge',
+      BOT_NAME: 'ICEstente',
       AUTHORIZED_NUMBERS: '5511999991111,5511999992222',
       FORWARD_BATCH_WINDOW_MS: '0',
       ...envOverrides,
@@ -208,4 +221,73 @@ export function makeTestConfig(envOverrides: Record<string, string | undefined> 
     'linux',
     '/tmp',
   );
+}
+
+/** Shared offline engine harness reused across engine, media, file-gen, task, and schedule suites. */
+export function createTestEngine(opts: {
+  env?: Record<string, string | undefined>;
+  budget?: BudgetLedger;
+  initialIso?: string;
+  dbPath?: string;
+  logMessageContent?: boolean;
+  groupId?: string;
+  groupName?: string;
+  members?: PersonRef[];
+} = {}) {
+  const db = openDatabase(opts.dbPath ?? ':memory:');
+  const store = new Store(db);
+  const clock = new FakeClock(opts.initialIso ?? '2026-12-09T15:00:00Z');
+  const wa = new FakeWhatsApp();
+  const llm = new FakeLlm();
+  const config = makeTestConfig(opts.env);
+  const budget = opts.budget ?? new BudgetLedger(':memory:', { monthlyBudgetUsd: config.monthlyBudgetUsd });
+  const sink = new FakeLogSink({ logMessageContent: opts.logMessageContent ?? config.logMessageContent, clock });
+  const engine = new ICEstenteEngine({ store, wa, llm, budget, config, clock, log: sink.logger });
+  const groupId = opts.groupId ?? DEFAULT_GROUP_ID;
+  wa.groups.set(
+    groupId,
+    opts.members ?? [
+      { jid: BOT_JID, phone: '5511900000000' },
+      { jid: AUTH_JID, phone: '5511999991111' },
+      { jid: FRIEND_JID, phone: '8613800138000' },
+    ],
+  );
+  if (opts.groupName) wa.groupNames.set(groupId, opts.groupName);
+  return { db, store, clock, wa, llm, config, budget, sink, engine, groupId };
+}
+
+let testMsgSeq = 1;
+
+export function makeGroupMsg(groupId: string, overrides: Partial<InboundMessage> = {}): InboundMessage {
+  return {
+    chatId: groupId,
+    chatType: 'group',
+    chatName: 'Amigos BR-CN',
+    messageId: `gm_${testMsgSeq++}`,
+    sender: { jid: FRIEND_JID, phone: '8613800138000' },
+    senderName: 'Wei',
+    timestamp: Date.parse('2026-12-09T15:00:00Z'),
+    kind: 'text',
+    mentions: [],
+    isForwarded: false,
+    fromMe: false,
+    ...overrides,
+  };
+}
+
+export function makeDmMsg(chatId: string, overrides: Partial<InboundMessage> = {}): InboundMessage {
+  const phone = chatId.endsWith('@s.whatsapp.net') ? chatId.split('@')[0] : undefined;
+  return {
+    chatId,
+    chatType: 'direct',
+    messageId: `dm_${testMsgSeq++}`,
+    sender: { jid: chatId, ...(phone ? { phone } : {}) },
+    senderName: chatId === ICE_JID ? 'ICE' : 'Daniel',
+    timestamp: Date.parse('2026-12-09T15:00:00Z'),
+    kind: 'text',
+    mentions: [],
+    isForwarded: false,
+    fromMe: false,
+    ...overrides,
+  };
 }

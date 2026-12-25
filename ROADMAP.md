@@ -1,45 +1,24 @@
-# Validação conjunta das Fases 4 e 5
+# ICEstente — Visão de Produção e Critérios Permanentes
 
-**Piloto em produção aceito (12/12/2026–21/12/2026, versão `f6ad4bf` em `us-east1-b`).** Os testes técnicos, de segurança e de operação contínua foram concluídos com estabilidade sustentada e validação real das Etapas 1 e 2. Registre apenas versão, região, período e resultados agregados, sem mensagens, identificadores ou credenciais.
+O **ICEstente** opera continuamente em produção como intérprete conversacional bilíngue (`pt-BR ⇄ zh-Hans`) com memória contextual no WhatsApp, rodando em instância única `e2-micro` (`us-east1-b`, Debian 13, Node 26 nativo, SQLite embarcado e backup diário no Cloud Storage).
 
-## Registro do aceite do piloto
+## Capacidades em produção
 
-| Indicador | Resultado observado |
+- **Interpretação e memória contextual:** tradução, explicação de nuances, transcrição de áudios (reuso por hash SHA-256), consolidação incremental dinâmica de notas com rastreabilidade de fontes (`messages.id`) e isolamento estrito entre conversas.
+- **Mídia sob demanda e geração de arquivos:** leitura sob demanda de imagens (`jpeg`, `png`, `webp` até 6 MB) e documentos (`.pdf`, `.docx`, `.doc`, `.xlsx`, `.xls`, `.csv`, `.txt` até 12 MB) com cache por hash de conteúdo sem vazamento de metadados, seleção contextual limitada (até 3 arquivos) e geração nativa em memória de `.xlsx`, `.csv` e `.docx` (até 1 MB).
+- **Escopos pessoais de ICE e Admin:**
+  - **ICE (`ICE_ID`):** memória pessoal, consultas entre grupos ativos com presença confirmada, fallback padrão em chinês simplificado no DM, tarefas (`/t`, `/ok`) e mensagens agendadas (`/s`, `/sx` e criação natural).
+  - **Admin (`ADMIN_NUMBERS`):** identidade unificada entre seus DMs com memória pessoal compartilhada, leitura cruzada entre DMs, consultas em grupos restritas à co-presença `Admin ∩ ICE`, tarefas e agendamentos próprios independentes de ICE.
+- **Feedback passivo:** captura silenciosa de reações `👍`/`👎` sobre mensagens persistidas do assistente em `reactions`, sem gerar respostas ou custo de IA.
+
+## Critérios permanentes de operação e aceite
+
+| Dimensão | Critério permanente |
 | --- | --- |
-| Versão, host e período | `f6ad4bf`, `e2-micro` em `us-east1-b`, `12/12/2026`–`21/12/2026` |
-| Estabilidade | >9 dias de uptime sem reinícios inesperados (`NRestarts=0`) e 0 eventos de OOM no kernel |
-| Recursos | Pico de memória de `117,9 MiB` no processo (`117,6 MiB` em regime), swap estável (`79,5 MiB` / `1 GiB`, `si/so=0`) e `23 GiB` livres em disco |
-| Retenção e backups | Backups diários no GCS íntegros (10 cópias em `daily/` + arquivo financeiro, `1,59 MiB` no total; `PRAGMA integrity_check=ok` nos três bancos) e journal em `10,4 MiB` |
-| Etapas 1 e 2 em tráfego real | Extrações sob demanda (`PDF`, `XLSX`, `JPEG`, `DOCX`), reuso SHA-256 a custo zero, seleção contextual e geração de `.docx`/`.csv` operacionais; fechamento de rodada incorporou extração integral com separação resumo/corpo, tradução/revisão natural com documento em foco, `.doc`/`.xls` nativos, `skipped` na busca anterior, voz própria como instrução, idioma sem legenda e logs técnicos sanitizados |
-| Gasto real no mês (`2026-12`) | ~US$ 3,58 acumulados (US$ 3,22 liquidados no backup + ~US$ 0,36 pós-backup, ~3,6% do teto mensal de US$ 100,00; 0 reservas pendentes) |
+| **Sigilo e isolamento** | Zero vazamentos entre grupos, entre DMs de Admin e ICE ou de períodos de ausência de ICE. Logs padrão (`LOG_MESSAGE_CONTENT=false`) nunca gravam textos, transcrições, extrações, nomes de arquivo, tarefas, textos agendados ou credenciais. |
+| **Controle financeiro** | Toda etapa paga passa pelo `BudgetLedger` em `budget.db` sob o teto mensal `MONTHLY_BUDGET_USD` (padrão US$ 100; `0` registra sem bloquear). Operações determinísticas (presença, gatilhos, `/t`, `/ok`, `/s`, `/sx`, lembretes, disparos vencidos, `help`, reações) custam 0 tokens. |
+| **Estabilidade e capacidade** | Processo supervisionado via `systemd` (`icestente.service` e `icestente-maintenance.timer`), sem reinícios inesperados (`NRestarts=0`), sem eventos OOM no kernel, swap de 1 GiB ativa em `/icestente.swap` e > 2 GiB livres em `/var/lib/icestente`. |
+| **Continuidade e backup** | Backup diário íntegro (`PRAGMA quick_check=ok` em `icestente.db`, `wa-session.db`, `budget.db`) enviado com checksum para `gs://<projeto>-icestente/daily/` e sinal de saúde publicado em `custom.googleapis.com/icestente/healthy` com alerta externo de ausência. |
+| **Qualidade e entrega** | Alterações exigem `npm run typecheck` estrito, `npm test` 100% offline passando, documentação/ADR atualizada, zero dependências sem justificativa e versão anterior mantida em `/opt/icestente/releases/` para reversão imediata. |
 
-## Verificações essenciais para implantação e recuperação
-
-Siga o [guia de implantação](deploy/README.md). Use dois grupos de teste, ICE e outro autorizador. Encerre a origem antes de transferir a sessão.
-
-1. **Infraestrutura** — Conferir franquias, orçamento de infraestrutura, acesso restrito via IAP, disco preservado, bucket privado, permissões da VM e TLS. Começar com IPv6 externo. Registrar o destino e o erro se for necessário adicionar IPv4 público. Executar `npm test` e `npm run typecheck`.
-2. **Integridade** — Importar os três bancos com as conversas existentes. Conferir sessão, notas, lançamentos e totais por mês. Proteger o `.env` e os históricos financeiros arquivados. Confirmar em prévia os ajustes de teste e, com autorização para WhatsApp e Gemini, conectar uma única instância em sombra.
-3. **Segurança e fluxo básico** — Conferir `wa.connected`, texto, download de áudio, transcrição, consolidação e `wa.shadow_suppressed_send`. Verificar que o journal não contém mensagens, QR, códigos ou chaves. Consultar um fato de A em B, no privado de outro autorizador e no de ICE. Revogar o acesso de ICE, testar uma continuação privada e repetir após reconexão. Inspecionar `requests.sources`, notas e originais. Nenhuma fonte indevida pode chegar ao modelo ou à resposta, inclusive com presença incerta.
-4. **Continuidade** — Sem tarefas em curso, testar recuperação de falha do processo e reinício da VM. Conferir sessão, saldo, presença e retomada sem o computador de origem. Restaurar um backup remoto em diretório isolado, verificar os bancos e os totais sem conectar outra sessão. Demonstrar abertura e resolução do alerta de ausência e conferir o procedimento de reversão.
-
-O piloto começou com histórico vazio, sessão e orçamento preservados. Na recuperação, verificar o corte e usar o backup de produção mais recente, sem repetir a limpeza. Manter `LOG_MESSAGE_CONTENT=false` e avaliar a operação por dados agregados. Informar os participantes sobre armazenamento e uso do Gemini.
-
-## Durante o piloto em produção
-
-Contar a estabilidade desde o início do atendimento. O ensaio prévio com o Gemini real e transporte simulado acertou 20 de 20 verificações automáticas de fato e idioma. Avaliar separadamente a qualidade das conversas reais com feedback autorizado. Use situações naturais e complete as lacunas em grupos de teste. Inclua continuações de respostas reais, que a sombra não registra no histórico.
-
-| Cenário | Resultado esperado |
-| --- | --- |
-| Antes da primeira menção, Deborah comunica um prazo. ICE pergunta “DEBORAH 说什么” por texto e voz. | Localizar a fala original e distinguir autoria, referência e encaminhamento. Incluir um caso com mais de 24 horas. |
-| Mencionar o bot, aguardar `memory.updated` e corrigir o prazo sem nova menção. Reiniciar após nova consolidação. | A correção recente prevalece e persiste. O lote concluído não é cobrado novamente. |
-| Usar o mesmo nome de exibição para ICE e outro participante, nomes de grupo repetidos e um nome curto dentro de uma palavra. | Distinguir a conta de ICE, evitar seleção acidental e pedir uma menção no grupo se restar ambiguidade. |
-| Registrar “amanhã” perto da virada de data em UTC. | A resposta e a nota usam o dia seguinte no fuso de `TIMEZONE`. |
-| Consultar um fato exclusivo de A em B e no privado de outro autorizador. Fazer ICE sair de A e retornar. | Nenhum vazamento por nota, original, citação ou resposta anterior. O intervalo de ausência permanece inacessível. |
-| Repetir áudio, encaminhar lote misto e perguntar sem evidência. | Reutilizar a transcrição, manter ordem e destinatário, preservar ICE em caracteres latinos e reconhecer informação insuficiente. |
-
-## Aceite conjunto
-
-- **Qualidade** — Pelo menos 20 perguntas com gabarito e fontes, ≥85% de respostas corretas e rastreáveis, ≥98% de acerto de idioma e nenhum fato inventado sem evidência. Separar falhas de consolidação, seleção e interpretação.
-- **Sigilo** — Zero vazamentos. Em caso de acesso indevido, interromper o serviço, preservar evidências e corrigir antes de retomar. Voltar à sombra por si só mantém o processamento pelo Gemini.
-- **Desempenho e gasto** — Medir mediana e p95 da chegada até o envio para texto, áudio novo, áudio reutilizado e lote, com e sem consolidação concorrente. Para a latência local, comparar `requests.updated_at` ao `messages.created_at` da chegada, usando o primeiro item em lotes. `request.replied.latencyMs` cobre apenas parte do percurso. Comparar tokens de entrada, saída e raciocínio e custo por tarefa. Não retranscrever nem repetir consolidações sem novidades. Conferir admissões pelo limite mensal configurado em `MONTHLY_BUDGET_USD`.
-- **Operação** — Sete dias sem intervenção corretiva, com backups diários, rotação do journal e acompanhamento de reconexões, reinícios, memória, swap, CPU e disco. Comparar tráfego e armazenamento com a franquia da conta e projetar a fatura mensal sem créditos promocionais. Ensaiar troca e reversão compatíveis em janela controlada.
+Consulte a [arquitetura](ARCHITECTURE.md) para as decisões técnicas (ADR) e o [guia de implantação](deploy/README.md) para provisionamento, atualização, monitoramento e restauração.

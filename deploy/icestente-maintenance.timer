@@ -1,5 +1,5 @@
 [Unit]
-Description=Check SinoBridge every five minutes
+Description=Check ICEstente every five minutes
 
 [Timer]
 OnBootSec=2min

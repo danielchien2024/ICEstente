@@ -1,7 +1,7 @@
 # AGENTS.md — Instruções para agentes de IA neste repositório
 
 ## Contexto
-ICEstente: intérprete conversacional bilíngue pt-BR ⇄ zh-Hans com memória contextual para grupos e DMs do WhatsApp. Leia [ARCHITECTURE.md](ARCHITECTURE.md) (decisões ADR) e [ROADMAP.md](ROADMAP.md) (fase atual e critérios de aceitação) antes de qualquer alteração.
+ICEstente: intérprete conversacional bilíngue pt-BR ⇄ zh-Hans com memória contextual para grupos e DMs do WhatsApp. Leia [ARCHITECTURE.md](ARCHITECTURE.md) (decisões ADR) e [ROADMAP.md](ROADMAP.md) (visão de produção e critérios permanentes) antes de qualquer alteração.
 
 ## Regras invioláveis
 1. **Não publicar** (`git push`, PRs, releases) sem autorização explícita do proprietário.
@@ -19,7 +19,7 @@ ICEstente: intérprete conversacional bilíngue pt-BR ⇄ zh-Hans com memória c
 - **Commits:** Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`…), pequenos e focados.
 - **Testes:** `node:test` em `test/**/*.test.ts`, determinísticos com fakes, sem rede e sem esperas por tempo fixo. Mantenha a suíte enxuta: foque em comportamento observável e riscos críticos, reutilize helpers e evite cenários repetitivos ou acoplados a detalhes internos/textos literais de prompt.
 - **Logs:** JSON estruturado; **nunca** registrar o conteúdo das mensagens, legendas, nomes de arquivo, extrações ou transcrições, exceto com `LOG_MESSAGE_CONTENT=true`.
-- **Dados:** tudo em `DATA_DIR` (padrão `%LOCALAPPDATA%\SinoBridge` no Windows e `~/.local/share/sinobridge` no Linux), fora do Git e do OneDrive. Notas permanentes do revisor ficam versionadas em [docs/revisor.md](docs/revisor.md); `.scratch/` é estritamente para arquivos temporários ignorados pelo Git.
+- **Dados:** tudo em `DATA_DIR` (padrão `%LOCALAPPDATA%\ICEstente` no Windows e `~/.local/share/icestente` no Linux), fora do Git e do OneDrive. Notas permanentes do revisor ficam versionadas em [docs/revisor.md](docs/revisor.md); `.scratch/` é estritamente para arquivos temporários ignorados pelo Git.
 
 ## Comandos
 ```powershell

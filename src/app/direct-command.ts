@@ -10,7 +10,7 @@ export type DirectCommandOutcome<S extends string> =
   | { status: S; responseWaId: string }
   | { status: 'ignored'; reason: string };
 
-export interface DirectCommandDeps {
+interface DirectCommandDeps {
   auth: AuthService;
   wa: WhatsAppPort;
   config: Config;

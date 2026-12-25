@@ -60,11 +60,11 @@ type Env = Readonly<Record<string, string | undefined>>;
 export function defaultDataDir(env: Env, platform: NodeJS.Platform = process.platform, home: string = os.homedir()): string {
   if (platform === 'win32') {
     const base = env['LOCALAPPDATA'] || path.win32.join(home, 'AppData', 'Local');
-    return path.win32.join(base, 'SinoBridge');
+    return path.win32.join(base, 'ICEstente');
   }
-  if (platform === 'darwin') return path.posix.join(home, 'Library', 'Application Support', 'SinoBridge');
+  if (platform === 'darwin') return path.posix.join(home, 'Library', 'Application Support', 'ICEstente');
   const base = env['XDG_DATA_HOME'] || path.posix.join(home, '.local', 'share');
-  return path.posix.join(base, 'sinobridge');
+  return path.posix.join(base, 'icestente');
 }
 
 function isValidTimeZone(tz: string): boolean {
@@ -148,7 +148,7 @@ export function loadConfig(env: Env = process.env, platform: NodeJS.Platform = p
   const config: Config = {
     logLevel: oneOf('LOG_LEVEL', ['debug', 'info', 'warn', 'error'] as const, 'info'),
     logMessageContent: bool('LOG_MESSAGE_CONTENT', false),
-    dbPath: pathApi.join(dataDir, 'sinobridge.db'),
+    dbPath: pathApi.join(dataDir, 'icestente.db'),
     timeZone,
     botName: str('BOT_NAME', 'ICEstente'),
     authorizers,

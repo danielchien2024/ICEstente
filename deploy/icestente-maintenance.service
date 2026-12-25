@@ -1,0 +1,20 @@
+[Unit]
+Description=ICEstente daily SQLite backup and health reporting
+After=icestente.service network-online.target
+
+[Service]
+Type=oneshot
+User=icestente
+WorkingDirectory=/var/lib/icestente
+UMask=0077
+LogNamespace=icestente
+ExecStart=/bin/bash /opt/icestente/current/deploy/maintenance.sh
+TimeoutStartSec=3min
+Nice=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/icestente
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+LimitCORE=0

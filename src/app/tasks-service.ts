@@ -21,7 +21,7 @@ import type { AuthService } from './auth-service.ts';
 import { DirectCommandRunner, type DirectCommandContext, type DirectCommandOutcome } from './direct-command.ts';
 import type { Clock, Logger, WhatsAppPort } from './ports.ts';
 
-export type TaskCommandOutcome = DirectCommandOutcome<'task_replied'>;
+type TaskCommandOutcome = DirectCommandOutcome<'task_replied'>;
 
 interface TaskServiceDeps {
   store: Store;

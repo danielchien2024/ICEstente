@@ -123,7 +123,7 @@ interface RequestInput {
  * Coordinates presence authorization, silent tracking, audio transcription,
  * DM forward batching, per-chat serialization, selective retrieval, budgeting, and replies.
  */
-export class SinoBridgeEngine {
+export class ICEstenteEngine {
   readonly memory: MemoryWorker;
   readonly auth: AuthService;
   readonly transcriber: Transcriber;

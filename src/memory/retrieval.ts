@@ -27,7 +27,7 @@ interface RetrievalInput {
   readable?: (m: StoredMessage) => boolean;
 }
 
-export function matchesTopic(text: string, terms: readonly string[]): boolean {
+function matchesTopic(text: string, terms: readonly string[]): boolean {
   const normalized = fold(text);
   return terms.some(term => normalized.includes(term));
 }

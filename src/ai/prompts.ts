@@ -2,7 +2,7 @@ import type { ExtractMediaInput, RespondInput, SelectMediaInput } from '../app/p
 import { createLocalClock, type LocalClock } from '../domain/local-clock.ts';
 import type { StoredMessage } from '../domain/types.ts';
 
-export interface RespondCapabilities {
+interface RespondCapabilities {
   checkMemory?: boolean;
   allowFile?: boolean;
   allowSchedule?: boolean;

@@ -108,7 +108,7 @@ export interface StoredNote extends MemoryNote {
   audience?: string;
 }
 
-export interface StoredReaction {
+interface StoredReaction {
   chatId: string;
   messageId: number;
   requestId: number | null;

@@ -7,8 +7,8 @@ mode=${2:-"--plan"}
 [[ $project =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ && $# -le 2 && ( $mode == --plan || $mode == --apply ) ]] || exit 2
 region=us-east1
 zone=us-east1-b
-sa="sinobridge@$project.iam.gserviceaccount.com"
-bucket="gs://$project-sinobridge"
+sa="icestente@$project.iam.gserviceaccount.com"
+bucket="gs://$project-icestente"
 gc() {
   if [[ $mode == --apply ]]; then
     gcloud --project="$project" "$@"
@@ -20,21 +20,21 @@ gc() {
 
 gc services enable compute.googleapis.com iam.googleapis.com oslogin.googleapis.com \
   iap.googleapis.com storage.googleapis.com monitoring.googleapis.com
-gc compute networks create sinobridge --subnet-mode=custom
-gc compute networks subnets create sinobridge --network=sinobridge --region="$region" \
+gc compute networks create icestente --subnet-mode=custom
+gc compute networks subnets create icestente --network=icestente --region="$region" \
   --range=10.37.0.0/24 --stack-type=IPV4_IPV6 --ipv6-access-type=EXTERNAL --enable-private-ip-google-access
-gc compute firewall-rules create sinobridge-iap --network=sinobridge --direction=INGRESS \
-  --source-ranges=35.235.240.0/20 --allow=tcp:22 --target-tags=sinobridge
-gc iam service-accounts create sinobridge
+gc compute firewall-rules create icestente-iap --network=icestente --direction=INGRESS \
+  --source-ranges=35.235.240.0/20 --allow=tcp:22 --target-tags=icestente
+gc iam service-accounts create icestente
 gc storage buckets create "$bucket" --location="$region" --default-storage-class=STANDARD \
   --public-access-prevention --uniform-bucket-level-access --soft-delete-duration=0 --lifecycle-file=lifecycle.json
 gc storage buckets add-iam-policy-binding "$bucket" --member="serviceAccount:$sa" --role=roles/storage.objectCreator --format=none
 gc projects add-iam-policy-binding "$project" --member="serviceAccount:$sa" --role=roles/monitoring.metricWriter --condition=None --format=none
-gc compute instances create sinobridge --zone="$zone" --machine-type=e2-micro \
+gc compute instances create icestente --zone="$zone" --machine-type=e2-micro \
   --image-project=debian-cloud --image-family=debian-13 --boot-disk-type=pd-standard --boot-disk-size=30GB \
   --no-boot-disk-auto-delete --deletion-protection --shielded-secure-boot \
-  --network-interface=subnet=sinobridge,stack-type=IPV4_IPV6,ipv6-network-tier=PREMIUM,no-address \
-  --metadata=enable-oslogin=TRUE,block-project-ssh-keys=TRUE --tags=sinobridge \
+  --network-interface=subnet=icestente,stack-type=IPV4_IPV6,ipv6-network-tier=PREMIUM,no-address \
+  --metadata=enable-oslogin=TRUE,block-project-ssh-keys=TRUE --tags=icestente \
   --service-account="$sa" --scopes=cloud-platform
-gc compute instances describe sinobridge --zone="$zone" \
+gc compute instances describe icestente --zone="$zone" \
   --format='yaml(machineType,networkInterfaces,disks,serviceAccounts)'

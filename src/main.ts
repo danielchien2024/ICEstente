@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { GeminiLlmAdapter } from './ai/gemini.ts';
 import { GEMINI_MODEL } from './budget/pricing.ts';
-import { SinoBridgeEngine } from './app/engine.ts';
+import { ICEstenteEngine } from './app/engine.ts';
 import { LlmError, systemClock, type LlmPort } from './app/ports.ts';
 import { BudgetLedger } from './budget/ledger.ts';
 import { loadConfig } from './config.ts';
@@ -64,7 +64,7 @@ async function main(): Promise<void> {
     config, store, log, clock: systemClock, authHandle,
     onQr: pairingRequired, onPairingCode: pairingRequired,
   });
-  const engine = new SinoBridgeEngine({ store, wa, llm, budget, config, clock: systemClock, log });
+  const engine = new ICEstenteEngine({ store, wa, llm, budget, config, clock: systemClock, log });
 
   wa.bindHooks({
     onMessage: (m) => engine.onMessage(m),

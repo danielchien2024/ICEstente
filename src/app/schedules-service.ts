@@ -22,7 +22,7 @@ import type { AuthService } from './auth-service.ts';
 import { DirectCommandRunner, type DirectCommandContext, type DirectCommandOutcome } from './direct-command.ts';
 import type { Clock, Logger, WhatsAppPort } from './ports.ts';
 
-export type ScheduleCommandOutcome = DirectCommandOutcome<'schedule_replied'>;
+type ScheduleCommandOutcome = DirectCommandOutcome<'schedule_replied'>;
 
 type TargetAccessState = 'authorized' | 'revoked' | 'defer';
 
