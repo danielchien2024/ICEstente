@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import type { BudgetDenyReason, BudgetLedger } from '../budget/ledger.ts';
-import { GEMINI_MEDIA_MODEL, GEMINI_MODEL } from '../budget/pricing.ts';
+import { callPaid, GEMINI_MEDIA_MODEL, GEMINI_MODEL, type BudgetDenyReason, type BudgetLedger, type PaidWork } from '../budget.ts';
 import type { Config } from '../config.ts';
+import { createLocalClock, type LocalClock } from '../domain/local-clock.ts';
 import {
   capMediaExtract,
   classifyMediaAttachment,
@@ -12,20 +12,23 @@ import {
   mediaExtractSummary,
   resolveMediaSpec,
 } from '../domain/media.ts';
-import { createLocalClock, type LocalClock } from '../domain/local-clock.ts';
-import { estimateTokens } from '../domain/text.ts';
-import type { InboundMessage, MediaStatus, StoredMessage, TranscriptStatus } from '../domain/types.ts';
+import { detectLang, estimateTokens } from '../domain/text.ts';
+import type { InboundMessage, MediaStatus, StoredMessage } from '../domain/types.ts';
 import type { Store } from '../memory/store.ts';
-import { callPaid, type PaidWork } from './paid-call.ts';
+import { readStatusCode, sanitizeError } from '../ops/logger.ts';
 import { MediaTooLargeError, type Clock, type LlmPort, type Logger, type MediaSelectionCandidate, type WhatsAppPort } from './ports.ts';
 
+const AUDIO_TOKENS_PER_SECOND = 32;
+const AUDIO_RETRY_BACKOFF_MS = [30_000, 90_000] as const;
 const EXTRACT_MAX_OUTPUT_TOKENS = 10_240;
 const SELECT_MAX_OUTPUT_TOKENS = 256;
 const MAX_CONTEXTUAL_MEDIA_SELECT = 3;
 export const PENDING_MEDIA_WINDOW_MS = 72 * 60 * 60 * 1000;
 const MAX_SELECTION_CANDIDATES = 12;
 
-interface ExtractAttemptResult {
+const PERMANENT_DOWNLOAD_RE = /\b(403|404|410)\b|gone|expired|not found|empty media key|invalid media|bad decrypt|decrypt|mac mismatch|corrupt/i;
+
+interface MediaAttemptResult {
   message: StoredMessage | null;
   status: 'done' | 'skipped' | 'deferred_budget' | 'unauthorized' | 'failed' | 'unavailable';
   reason?: string;
@@ -33,6 +36,7 @@ interface ExtractAttemptResult {
   reused?: boolean;
   transient?: boolean;
   budgetReason?: BudgetDenyReason;
+  stopQueue?: boolean;
 }
 
 interface TargetMediaSummary {
@@ -52,8 +56,6 @@ interface ContextualMediaResult {
   extractedIds: number[];
 }
 
-const PERMANENT_DOWNLOAD_RE = /\b(403|404|410)\b|gone|expired|not found|empty media key|invalid media|bad decrypt|decrypt|mac mismatch|corrupt/i;
-
 interface InitialMediaMeta {
   mediaRef: string | null;
   mediaMime: string | null;
@@ -62,15 +64,18 @@ interface InitialMediaMeta {
   mediaStatus: MediaStatus;
 }
 
-/** Extracts lightweight arrival metadata for `messages` without downloading any file. */
-export function initialMediaMeta(msg: InboundMessage, transcriptStatus: TranscriptStatus): InitialMediaMeta {
+/** Single arrival metadata classifier for audio, images, documents, and unsupported media (0 downloads). */
+export function initialMediaMeta(msg: InboundMessage, audioCfg: Config['audio']): InitialMediaMeta {
   if (msg.kind === 'audio') {
+    if (!msg.audio || audioCfg.mode === 'off' || msg.audio.seconds > audioCfg.maxSeconds) {
+      return { mediaRef: null, mediaMime: msg.audio?.mimeType ?? null, mediaName: null, mediaBytes: null, mediaStatus: 'skipped' };
+    }
     return {
-      mediaRef: transcriptStatus === 'skipped' ? null : (msg.audio?.mediaRef ?? null),
-      mediaMime: msg.audio?.mimeType ?? null,
+      mediaRef: msg.audio.mediaRef,
+      mediaMime: msg.audio.mimeType,
       mediaName: null,
       mediaBytes: null,
-      mediaStatus: 'none',
+      mediaStatus: audioCfg.mode === 'eager' ? 'pending' : 'none',
     };
   }
   if (!isMediaAttachmentKind(msg.kind)) {
@@ -94,52 +99,6 @@ export function initialMediaMeta(msg: InboundMessage, transcriptStatus: Transcri
   };
 }
 
-function readStatusCode(err: unknown, depth = 0): number | null {
-  if (!err || typeof err !== 'object' || depth > 2) return null;
-  const obj = err as Record<string, unknown>;
-  const output = obj['output'] && typeof obj['output'] === 'object' ? (obj['output'] as Record<string, unknown>) : null;
-  const payload = output?.['payload'] && typeof output['payload'] === 'object' ? (output['payload'] as Record<string, unknown>) : null;
-  for (const raw of [obj['status'], obj['statusCode'], output?.['statusCode'], payload?.['statusCode']]) {
-    const n = typeof raw === 'number' ? raw : typeof raw === 'string' && /^\d{3}$/.test(raw) ? Number(raw) : NaN;
-    if (Number.isInteger(n) && n >= 100 && n <= 599) return n;
-  }
-  return obj['cause'] ? readStatusCode(obj['cause'], depth + 1) : null;
-}
-
-function sanitizeMediaError(err: unknown, mediaName?: string | null): { httpStatus?: number; error: string } {
-  const statusFromObj = readStatusCode(err);
-  let raw =
-    typeof err === 'string'
-      ? err
-      : err instanceof Error
-        ? err.message
-        : err && typeof err === 'object' && 'message' in err
-          ? String((err as { message: unknown }).message)
-          : String(err ?? 'unknown_error');
-  const code =
-    err && typeof err === 'object' && 'code' in err && typeof (err as { code: unknown }).code === 'string'
-      ? (err as { code: string }).code
-      : null;
-  if (code && !raw.includes(code)) raw = `${code}: ${raw}`;
-  const statusFromText = /(?:\b(?:HTTP(?:\/\d(?:\.\d)?)?|status(?:\s*code)?)\s*[:=]?\s*|\()(4\d\d|5\d\d)\b/i.exec(raw);
-  const httpStatus = statusFromObj ?? (statusFromText ? Number(statusFromText[1]) : null);
-
-  let clean = raw.replace(/[\r\n\t]+/g, ' ');
-  if (mediaName?.trim()) clean = clean.replaceAll(mediaName.trim(), '<file>');
-  clean = clean
-    .replace(/https?:\/\/\S+/gi, '<url>')
-    .replace(/\bAIza[0-9A-Za-z_-]{10,}\b/g, '<key>')
-    .replace(/\b(key|token|apikey|api_key|secret|signature|auth)\s*=\s*[^\s&"',;)]+/gi, '$1=<redacted>')
-    .replace(/\b\d{5,20}@(?:s\.whatsapp\.net|g\.us|lid)\b/gi, '<jid>')
-    .replace(/\b\d{10,15}\b/g, '<num>')
-    .replace(/(^|[\s"'(=:])[A-Za-z]:\\[^\s"',;:)]+/g, '$1<path>')
-    .replace(/(^|[\s"'(=:])\/(?:(?:[\w.-]+\/)+[\w.-]*|(?:tmp|var|etc|opt|home|usr|root|proc|dev|mnt|srv|Users)\b[^\s"',;:)]*)/g, '$1<path>')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 160);
-  return { ...(httpStatus !== null ? { httpStatus } : {}), error: clean || 'unknown_error' };
-}
-
 function isPermanentDownloadError(err: unknown): boolean {
   const status = readStatusCode(err);
   if (status === 403 || status === 404 || status === 410) return true;
@@ -148,23 +107,28 @@ function isPermanentDownloadError(err: unknown): boolean {
 }
 
 /**
- * On-demand extractor and contextual selector for images (<= 6 MB) and documents (<= 12 MB).
- * - Strictly enforces at most 1 in-memory download/extraction at a time (e2-micro RAM protection).
- * - Uses `gemini-4-neon` exclusively for extraction and `gemini-4-hydrogen` for lightweight selection.
- * - Reuses SHA-256 extractions at 0 cost, preserves caption/fileName, and keeps `media_ref` on transient errors.
+ * Unified media service handling:
+ * - Audio transcription (passive eager queue + on-demand, 30s/90s retry backoff, `gemini-4-hydrogen`).
+ * - Image/document extraction & contextual selection (strictly on-demand, concurrency cap = 1, `gemini-4-neon`/`gemini-4-hydrogen`).
+ * Shares in-flight tracking, `kind`-scoped SHA-256 deduplication, and single `wa.downloadMedia`.
  */
-export class MediaExtractor {
+export class MediaService {
   private readonly store: Store;
   private readonly wa: WhatsAppPort;
   private readonly llm: LlmPort;
   private readonly budget: BudgetLedger;
+  private readonly config: Config;
   private readonly clock: Clock;
   private readonly log: Logger;
   private readonly localClock: LocalClock;
-  private readonly inFlight = new Map<number, Promise<ExtractAttemptResult>>();
-  private readonly byHash = new Map<string, Promise<ExtractAttemptResult>>();
-  private activeSlot = false;
-  private readonly slotWaiters: Array<() => void> = [];
+  private readonly isPaused: () => boolean;
+  private readonly onAudioCompleted: (msg: StoredMessage) => void;
+  private readonly isChatActive: (chatId: string) => Promise<boolean>;
+
+  private readonly inFlight = new Map<number, Promise<MediaAttemptResult>>();
+  private readonly byHash = new Map<string, Promise<MediaAttemptResult>>();
+  private attachmentSlotBusy = false;
+  private readonly attachmentSlotWaiters: Array<() => void> = [];
 
   constructor(deps: {
     store: Store;
@@ -174,29 +138,197 @@ export class MediaExtractor {
     config: Config;
     clock: Clock;
     log: Logger;
+    isPaused: () => boolean;
+    onAudioCompleted: (msg: StoredMessage) => void;
+    isChatActive: (chatId: string) => Promise<boolean>;
   }) {
     this.store = deps.store;
     this.wa = deps.wa;
     this.llm = deps.llm;
     this.budget = deps.budget;
+    this.config = deps.config;
     this.clock = deps.clock;
     this.log = deps.log;
     this.localClock = createLocalClock(deps.config.timeZone);
+    this.isPaused = deps.isPaused;
+    this.onAudioCompleted = deps.onAudioCompleted;
+    this.isChatActive = deps.isChatActive;
   }
 
-  /** Waits for any running extractions to finish (used during graceful shutdown). */
+  /** Waits for all running audio transcriptions and media extractions to settle (graceful shutdown). */
   async waitForInFlight(): Promise<void> {
     while (this.inFlight.size > 0) {
       await Promise.allSettled([...this.inFlight.values()]);
     }
   }
 
-  /** Ensures a single image/document message is extracted once on demand. */
+  // ---------------------------------------------------------------- audio transcription
+  /** Ensures a specific audio message is transcribed once (interactive priority). */
+  async ensureTranscribed(messageId: number, work: PaidWork = { admitted: false, costMicros: 0 }): Promise<MediaAttemptResult> {
+    const existing = this.inFlight.get(messageId);
+    if (existing) {
+      const result = await existing;
+      if (result.status !== 'deferred_budget' || !work.admitted) return result;
+    }
+    const claimed = this.store.claimAudio(messageId);
+    if (claimed) return this.trackAudio(claimed, false, work);
+    const message = this.store.getMessage(messageId);
+    return { message, status: message?.mediaStatus === 'done' ? 'done' : 'unavailable' };
+  }
+
+  /** Sequentially drains pending passive audio transcriptions with monotonic cursor (never loops). */
+  async drainAudioQueue(): Promise<number> {
+    if (this.isPaused() || this.config.audio.mode !== 'eager') return 0;
+    let processed = 0;
+    let cursorId = 0;
+
+    while (!this.isPaused()) {
+      const claimed = this.store.claimNextAudio(this.clock.now(), cursorId);
+      if (!claimed) break;
+      cursorId = claimed.id;
+      const result = await this.trackAudio(claimed, true);
+      if (result.status === 'done') processed++;
+      if (result.status === 'deferred_budget' || result.stopQueue) break;
+    }
+    return processed;
+  }
+
+  private trackAudio(msg: StoredMessage, passive: boolean, work: PaidWork = { admitted: false, costMicros: 0 }): Promise<MediaAttemptResult> {
+    const p = this.runClaimedAudio(msg, passive, work).finally(() => this.inFlight.delete(msg.id));
+    this.inFlight.set(msg.id, p);
+    return p;
+  }
+
+  private failAudio(msg: StoredMessage, retryable: boolean) {
+    const delay = AUDIO_RETRY_BACKOFF_MS[msg.mediaAttempts];
+    const retryAt = retryable && delay ? this.clock.now() + delay : null;
+    return { message: this.store.failAudio(msg.id, retryAt), retryAt };
+  }
+
+  private async runClaimedAudio(msg: StoredMessage, passive: boolean, work: PaidWork): Promise<MediaAttemptResult> {
+    const fallbackStatus: MediaStatus = this.config.audio.mode === 'eager' ? 'pending' : 'none';
+    if (!(await this.isChatActive(msg.chatId))) {
+      this.store.releaseMedia(msg.id, fallbackStatus);
+      return { message: this.store.getMessage(msg.id), status: 'unauthorized' };
+    }
+
+    let payload: { bytes: Uint8Array; mimeType: string } | null = null;
+    let downloadFailed = false;
+    try {
+      payload = msg.mediaRef ? await this.wa.downloadMedia(msg.mediaRef) : null;
+    } catch (err) {
+      downloadFailed = true;
+      this.log.warn('transcribe.download_error', { messageId: msg.id, ...sanitizeError(err) });
+    }
+
+    if (!(await this.isChatActive(msg.chatId))) {
+      this.store.releaseMedia(msg.id, fallbackStatus);
+      return { message: this.store.getMessage(msg.id), status: 'unauthorized' };
+    }
+    if (!payload) {
+      return { message: this.failAudio(msg, downloadFailed).message, status: 'unavailable' };
+    }
+
+    const sha256 = createHash('sha256').update(payload.bytes).digest('hex');
+    const hashKey = `audio:${sha256}`;
+    while (this.byHash.has(hashKey)) {
+      await this.byHash.get(hashKey);
+      if (!(await this.isChatActive(msg.chatId))) {
+        this.store.releaseMedia(msg.id, fallbackStatus);
+        return { message: msg, status: 'unauthorized' };
+      }
+    }
+
+    const cached = this.store.findMediaByHash('audio', sha256);
+    if (cached) {
+      this.store.completeAudio(msg.id, cached.text, cached.lang, sha256);
+      this.onAudioCompleted(msg);
+      if (!msg.isForwarded && cached.lang !== 'und') this.store.bumpLang(msg.senderId, msg.senderName, cached.lang, this.clock.now());
+      this.log.info('transcribe.reused_hash', { messageId: msg.id, chatId: msg.chatId, lang: cached.lang });
+      return { message: this.store.getMessage(msg.id), status: 'done', reused: true };
+    }
+
+    const pending = this.transcribeAudioBytes(msg, payload, sha256, passive, work);
+    this.byHash.set(hashKey, pending);
+    try {
+      return await pending;
+    } finally {
+      this.byHash.delete(hashKey);
+    }
+  }
+
+  private async transcribeAudioBytes(
+    msg: StoredMessage,
+    payload: { bytes: Uint8Array; mimeType: string },
+    sha256: string,
+    passive: boolean,
+    work: PaidWork,
+  ): Promise<MediaAttemptResult> {
+    const model = GEMINI_MODEL;
+    const seconds = Math.max(1, msg.audioSeconds ?? 30);
+    const audioInputTokens = Math.ceil(seconds * AUDIO_TOKENS_PER_SECOND);
+    const maxOutputTokens = Math.min(8192, Math.max(2048, Math.ceil(seconds * 15)));
+
+    const step = await callPaid(
+      this.budget,
+      this.clock,
+      () => this.isChatActive(msg.chatId),
+      work,
+      {
+        task: 'transcribe',
+        model,
+        passive,
+        estimate: { inputTokens: audioInputTokens + 200, audioInputTokens, outputTokens: maxOutputTokens },
+        ref: 'msg:' + msg.id,
+      },
+      () => this.llm.transcribe({ audio: payload.bytes, mimeType: payload.mimeType, model, maxOutputTokens }),
+    );
+
+    if (step.ok) {
+      const out = step.output;
+      const lang = out.lang === 'und' ? detectLang(out.text) : out.lang;
+      this.store.completeAudio(msg.id, out.text, lang, sha256);
+      this.onAudioCompleted(msg);
+      if (!msg.isForwarded && lang !== 'und') this.store.bumpLang(msg.senderId, msg.senderName, lang, this.clock.now());
+      this.log.info('transcribe.done', {
+        messageId: msg.id,
+        chatId: msg.chatId,
+        lang,
+        attempt: msg.mediaAttempts + 1,
+        recovered: msg.mediaAttempts > 0,
+        ...out.usage,
+        costMicros: step.costMicros,
+        transcript: out.text,
+      });
+      return { message: this.store.getMessage(msg.id), status: 'done' };
+    }
+
+    if (step.kind !== 'llm_error') {
+      this.store.releaseMedia(msg.id, this.config.audio.mode === 'eager' ? 'pending' : 'none');
+      if (step.kind === 'config_error') this.log.error('transcribe.budget_config_error', { messageId: msg.id, reason: step.reason });
+      if (step.kind === 'budget_denied') return { message: msg, status: 'deferred_budget', budgetReason: step.reason };
+      return { message: msg, status: step.kind === 'unauthorized' ? 'unauthorized' : 'failed', stopQueue: true };
+    }
+
+    const { message, retryAt } = this.failAudio(msg, step.retryable);
+    this.log.warn('transcribe.failed', {
+      messageId: msg.id,
+      attempt: message.mediaAttempts,
+      nextStatus: message.mediaStatus,
+      nextRetryAt: retryAt,
+      possiblyBilled: step.possiblyBilled,
+      error: step.error,
+    });
+    return { message, status: 'failed' };
+  }
+
+  // ---------------------------------------------------------------- on-demand image & document extraction
+  /** Ensures a single image/document message is extracted once on demand (concurrency cap = 1). */
   async ensureExtracted(
     messageId: number,
     work: PaidWork,
     authorized: () => Promise<boolean>,
-  ): Promise<ExtractAttemptResult> {
+  ): Promise<MediaAttemptResult> {
     const existing = this.inFlight.get(messageId);
     if (existing) {
       const res = await existing;
@@ -204,10 +336,10 @@ export class MediaExtractor {
     }
 
     const current = this.store.getMessage(messageId);
-    if (!current || (current.kind !== 'image' && current.kind !== 'document')) {
+    if (!current || !isMediaAttachmentKind(current.kind)) {
       return { message: current, status: 'unavailable', reason: 'not_media' };
     }
-    if (current.mediaStatus === 'done' && current.mediaExtract) {
+    if (current.mediaStatus === 'done' && current.mediaText) {
       return { message: current, status: 'done', reused: true };
     }
     if (current.mediaStatus === 'skipped') {
@@ -220,14 +352,14 @@ export class MediaExtractor {
       };
     }
 
-    const claimed = this.store.claimMedia(messageId);
+    const claimed = this.store.claimAttachment(messageId);
     if (!claimed) {
       const fresh = this.store.getMessage(messageId);
-      if (fresh?.mediaStatus === 'done' && fresh.mediaExtract) return { message: fresh, status: 'done', reused: true };
+      if (fresh?.mediaStatus === 'done' && fresh.mediaText) return { message: fresh, status: 'done', reused: true };
       return { message: fresh, status: 'unavailable', reason: 'no_media_ref' };
     }
 
-    const p = this.withSlot(() => this.runClaimed(claimed, work, authorized)).finally(() => {
+    const p = this.withAttachmentSlot(() => this.runClaimedAttachment(claimed, work, authorized)).finally(() => {
       this.inFlight.delete(messageId);
     });
     this.inFlight.set(messageId, p);
@@ -248,9 +380,9 @@ export class MediaExtractor {
 
     for (let i = 0; i < updated.length; i++) {
       const item = updated[i]!;
-      if (item.kind !== 'image' && item.kind !== 'document') continue;
+      if (!isMediaAttachmentKind(item.kind)) continue;
+      if (item.mediaStatus === 'done' && item.mediaText) continue;
 
-      if (item.mediaStatus === 'done' && item.mediaExtract) continue;
       if (item.mediaStatus === 'skipped') {
         const check = classifyMediaAttachment(item.kind, item.mediaMime, item.mediaName, item.mediaBytes);
         if (!check.supported && check.reason === 'too_large') tooLargeMaxMb = check.maxMb ?? 12;
@@ -293,7 +425,7 @@ export class MediaExtractor {
   }
 
   /**
-   * For unquoted questions: finds eligible unopened images/documents in context or authorized chats,
+   * For unquoted questions: finds eligible unopened images/documents in context or authorized chats (72h window),
    * uses `gemini-4-hydrogen` to select at most 3 relevant files, and extracts them with `gemini-4-neon`.
    */
   async selectAndExtractContextual(input: {
@@ -314,7 +446,7 @@ export class MediaExtractor {
     if (!input.query.trim()) return { status: 'ok', updatedMessages: [], extractedIds: [] };
 
     const isEligiblePending = (m: StoredMessage): boolean =>
-      (m.kind === 'image' || m.kind === 'document') &&
+      isMediaAttachmentKind(m.kind) &&
       m.mediaStatus === 'none' &&
       m.mediaRef !== null &&
       m.id !== input.triggerId &&
@@ -368,12 +500,12 @@ export class MediaExtractor {
     });
 
     const recentContext = input.context
-      .filter((m) => m.text?.trim() || m.transcript?.trim() || m.mediaExtract?.trim())
+      .filter((m) => m.text?.trim() || m.mediaText?.trim())
       .slice(-6)
       .map((m) => {
         const who = input.formatSender(m);
-        const extract = m.isBot ? m.mediaExtract : mediaExtractSummary(m.mediaExtract);
-        const body = (extract ?? m.transcript ?? m.text ?? '').slice(0, 160);
+        const mediaPart = !m.isBot && isMediaAttachmentKind(m.kind) ? mediaExtractSummary(m.mediaText) : m.mediaText;
+        const body = (mediaPart ?? m.text ?? '').slice(0, 160);
         return `[#${m.id} | ${who}] ${body}`;
       });
 
@@ -416,7 +548,7 @@ export class MediaExtractor {
         requestId: input.requestId,
         chatId: input.chatId,
         reason: step.kind,
-        ...(step.kind === 'llm_error' ? sanitizeMediaError(step.error) : {}),
+        ...(step.kind === 'llm_error' ? sanitizeError(step.error) : {}),
       });
       return { status: 'ok', updatedMessages: [], extractedIds: [] };
     }
@@ -452,24 +584,24 @@ export class MediaExtractor {
     return { status: 'ok', updatedMessages, extractedIds };
   }
 
-  private async withSlot<T>(fn: () => Promise<T>): Promise<T> {
-    while (this.activeSlot) {
-      await new Promise<void>((resolve) => this.slotWaiters.push(resolve));
+  private async withAttachmentSlot<T>(fn: () => Promise<T>): Promise<T> {
+    while (this.attachmentSlotBusy) {
+      await new Promise<void>((resolve) => this.attachmentSlotWaiters.push(resolve));
     }
-    this.activeSlot = true;
+    this.attachmentSlotBusy = true;
     try {
       return await fn();
     } finally {
-      this.activeSlot = false;
-      this.slotWaiters.shift()?.();
+      this.attachmentSlotBusy = false;
+      this.attachmentSlotWaiters.shift()?.();
     }
   }
 
-  private async runClaimed(
+  private async runClaimedAttachment(
     msg: StoredMessage,
     work: PaidWork,
     authorized: () => Promise<boolean>,
-  ): Promise<ExtractAttemptResult> {
+  ): Promise<MediaAttemptResult> {
     const startedAt = this.clock.now();
     if (!(await authorized())) {
       this.store.releaseMedia(msg.id, 'none');
@@ -497,7 +629,7 @@ export class MediaExtractor {
         return { message: this.store.getMessage(msg.id), status: 'skipped', reason: 'too_large', maxMb };
       }
       const permanent = isPermanentDownloadError(err);
-      const updated = this.store.failMedia(msg.id, permanent);
+      const updated = this.store.failAttachment(msg.id, permanent);
       this.log.warn('media.extract_failed', {
         messageId: msg.id,
         chatId: msg.chatId,
@@ -506,7 +638,7 @@ export class MediaExtractor {
         bytes: msg.mediaBytes,
         transient: !permanent,
         reason: 'download_error',
-        ...sanitizeMediaError(err, msg.mediaName),
+        ...sanitizeError(err, msg.mediaName),
       });
       return { message: updated, status: 'failed', reason: 'download_error', transient: !permanent };
     }
@@ -517,7 +649,7 @@ export class MediaExtractor {
     }
 
     if (!payload) {
-      const updated = this.store.failMedia(msg.id, true);
+      const updated = this.store.failAttachment(msg.id, true);
       this.log.warn('media.extract_failed', {
         messageId: msg.id,
         chatId: msg.chatId,
@@ -549,18 +681,19 @@ export class MediaExtractor {
       return { message: this.store.getMessage(msg.id), status: 'skipped', reason: 'too_large', maxMb: spec.maxMb };
     }
 
-    // Content-hash deduplication: reuse prior extraction at 0 cost.
     const sha256 = createHash('sha256').update(bytes).digest('hex');
-    while (this.byHash.has(sha256)) {
-      await this.byHash.get(sha256);
+    const hashKey = `${msg.kind}:${sha256}`;
+    while (this.byHash.has(hashKey)) {
+      await this.byHash.get(hashKey);
       if (!(await authorized())) {
         this.store.releaseMedia(msg.id, 'none');
         return { message: this.store.getMessage(msg.id), status: 'unauthorized' };
       }
     }
-    const cached = this.store.findMediaExtractByHash(sha256);
+
+    const cached = this.store.findMediaByHash(msg.kind, sha256);
     if (cached) {
-      this.store.completeMediaExtract(msg.id, cached.extract, cached.model, sha256, bytes.byteLength);
+      this.store.completeAttachment(msg.id, cached.text, sha256, bytes.byteLength);
       this.log.info('media.reused_hash', {
         messageId: msg.id,
         chatId: msg.chatId,
@@ -572,16 +705,16 @@ export class MediaExtractor {
       return { message: this.store.getMessage(msg.id), status: 'done', reused: true };
     }
 
-    const pending = this.extractPayload(msg, bytes, spec, sha256, work, authorized, startedAt);
-    this.byHash.set(sha256, pending);
+    const pending = this.extractAttachmentPayload(msg, bytes, spec, sha256, work, authorized, startedAt);
+    this.byHash.set(hashKey, pending);
     try {
       return await pending;
     } finally {
-      this.byHash.delete(sha256);
+      this.byHash.delete(hashKey);
     }
   }
 
-  private async extractPayload(
+  private async extractAttachmentPayload(
     msg: StoredMessage,
     bytes: Uint8Array,
     spec: NonNullable<ReturnType<typeof resolveMediaSpec>>,
@@ -589,13 +722,13 @@ export class MediaExtractor {
     work: PaidWork,
     authorized: () => Promise<boolean>,
     startedAt: number,
-  ): Promise<ExtractAttemptResult> {
+  ): Promise<MediaAttemptResult> {
     const kind = msg.kind as 'image' | 'document';
 
     if (spec.delivery === 'text') {
       const decoded = decodeTextMedia(bytes);
       if (decoded.corrupted) {
-        const updated = this.store.failMedia(msg.id, true);
+        const updated = this.store.failAttachment(msg.id, true);
         this.log.warn('media.extract_failed', {
           messageId: msg.id,
           chatId: msg.chatId,
@@ -608,10 +741,9 @@ export class MediaExtractor {
         return { message: updated, status: 'failed', reason: 'corrupted_text', transient: false };
       }
       if (!decoded.text) {
-        this.store.completeMediaExtract(
+        this.store.completeAttachment(
           msg.id,
           'Tipo: arquivo de texto\nResumo: arquivo vazio (sem conteúdo legível).',
-          'local-empty',
           sha256,
           bytes.byteLength,
         );
@@ -686,10 +818,10 @@ export class MediaExtractor {
     startedAt: number,
     step: Awaited<ReturnType<typeof callPaid<{ extract: string; usage: { inputTokens: number; outputTokens: number; thoughtsTokens?: number }; truncated?: boolean }>>>,
     inputTruncated = false,
-  ): ExtractAttemptResult {
+  ): MediaAttemptResult {
     if (step.ok) {
       const capped = capMediaExtract(step.output.extract, step.output.truncated === true || inputTruncated);
-      this.store.completeMediaExtract(msg.id, capped.extract, GEMINI_MEDIA_MODEL, sha256, byteLength);
+      this.store.completeAttachment(msg.id, capped.extract, sha256, byteLength);
       this.log.info('media.extracted', {
         messageId: msg.id,
         chatId: msg.chatId,
@@ -719,9 +851,8 @@ export class MediaExtractor {
       return { message: this.store.getMessage(msg.id), status: 'failed', reason: step.reason, transient: true };
     }
 
-    // LLM error: preserve media_ref on retryable transient errors; clear on permanent 4xx/corrupted rejections.
     const permanent = !step.retryable;
-    const updated = this.store.failMedia(msg.id, permanent);
+    const updated = this.store.failAttachment(msg.id, permanent);
     this.log.warn('media.extract_failed', {
       messageId: msg.id,
       chatId: msg.chatId,
@@ -731,7 +862,7 @@ export class MediaExtractor {
       transient: !permanent,
       possiblyBilled: step.possiblyBilled,
       reason: 'llm_error',
-      ...sanitizeMediaError(step.error, msg.mediaName),
+      ...sanitizeError(step.error, msg.mediaName),
     });
     return { message: updated, status: 'failed', reason: 'llm_error', transient: !permanent };
   }

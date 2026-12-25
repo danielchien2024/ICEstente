@@ -281,26 +281,15 @@ export class BaileysAdapter implements WhatsAppPort {
     this.groupNames.delete(normalizeJid(chatId));
   }
 
-  async downloadAudio(mediaRef: string): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
-    return this.downloadStoredMedia(mediaRef, 'audio/ogg');
-  }
-
   async downloadMedia(mediaRef: string, opts?: { maxBytes?: number }): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
-    return this.downloadStoredMedia(mediaRef, 'application/octet-stream', opts?.maxBytes);
-  }
-
-  private async downloadStoredMedia(
-    mediaRef: string,
-    fallbackMime: string,
-    maxBytes?: number,
-  ): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
     if (!this.sock || this.phase !== 'open') throw new Error('WhatsApp socket is not connected');
     const raw = deserializeMediaRef(mediaRef);
     if (!raw) return null;
     const controller = new AbortController();
     const source = await this.mediaDownloader(raw, this.sock, { signal: controller.signal });
-    const buf = await readBoundedMedia(source, maxBytes, controller);
+    const buf = await readBoundedMedia(source, opts?.maxBytes, controller);
     const inner = normalizeMessageContent(raw.message);
+    const fallbackMime = inner?.audioMessage ? 'audio/ogg' : 'application/octet-stream';
     const rawMime =
       inner?.audioMessage?.mimetype ??
       inner?.imageMessage?.mimetype ??

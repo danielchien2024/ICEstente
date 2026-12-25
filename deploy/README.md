@@ -92,9 +92,9 @@ gcloud compute ssh icestente "${IAP[@]}" --command='install -d -m 700 stage/priv
 gcloud compute scp --recurse "$WORK/state/runtime" .env icestente:stage/private/ "${IAP[@]}"
 ```
 
-Confira totais mensais em microdólares e contagem de lançamentos. Registros financeiros arquivados sob `financial/` no bucket privado ficam fora da expiração de `daily/` e seus valores já integram `budget.db` — nunca os some novamente. Mantenha uma cópia segura independente do `.env`. Para uma virada limpa autorizada, pare o serviço e o temporizador antes de executar `export NOVO_DESTINO --fresh` no estado mais recente. A cópia preserva sessão e saldo e cria um `icestente.db` vazio com o instante de corte (`history_start_ms`). A exportação preserva os originais. Só restaure conjuntos posteriores ao corte com o mesmo `history_start_ms`.
+Confira totais mensais em microdólares e contagem de lançamentos. Mantenha uma cópia segura independente do `.env`. Para uma virada limpa autorizada, pare o serviço e o temporizador antes de executar `export NOVO_DESTINO --fresh` no estado mais recente: a validação na origem verifica apenas a sessão e o orçamento, a cópia preserva sessão e saldo e cria um `icestente.db` v1 vazio com o instante de corte (`history_start_ms`), validando os três bancos no destino. A exportação preserva os originais. Só restaure conjuntos posteriores ao corte com o mesmo `history_start_ms`.
 
-Na VM, a importação recusa uma instalação existente. Confira os totais novamente. Proteja e remova as cópias temporárias da transferência após a aceitação, sem remover os originais, os arquivos financeiros ou os backups necessários.
+Na VM, a importação recusa uma instalação existente. Confira os totais novamente. Proteja e remova as cópias temporárias da transferência após a aceitação, sem remover os originais ou os backups necessários.
 
 ```bash
 cd "$HOME/stage/$REV"

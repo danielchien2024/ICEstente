@@ -2,9 +2,8 @@ import { existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { loadConfig } from '../config.ts';
-import { openDatabase } from '../memory/database.ts';
+import { openDatabase, SCHEMA_VERSION } from '../memory/database.ts';
 import { Store } from '../memory/store.ts';
-import { SCHEMA_VERSION } from '../memory/schema.ts';
 
 const files = ['icestente.db', 'wa-session.db', 'budget.db'] as const;
 
@@ -14,24 +13,30 @@ function inspect<T>(file: string, read: (db: DatabaseSync) => T): T {
 }
 
 /** Read-only verification for transfer, restore and scheduled snapshots. Never log keys or message content. */
-export function verifyState(dir: string) {
-  for (const name of files) {
-    inspect(path.join(dir, name), db => {
+export function verifyState(dir: string, opts: { includeConversations?: boolean } = {}) {
+  const targets = opts.includeConversations === false ? (['wa-session.db', 'budget.db'] as const) : files;
+  for (const name of targets) {
+    inspect(path.join(dir, name), (db) => {
       if (db.prepare('PRAGMA quick_check').get()?.quick_check !== 'ok') throw new Error('SQLite check failed: ' + name);
       if (name === 'icestente.db') {
-        if (db.prepare('PRAGMA user_version').get()?.user_version !== SCHEMA_VERSION ||
-            db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Invalid conversation database');
+        if (
+          db.prepare('PRAGMA user_version').get()?.user_version !== SCHEMA_VERSION ||
+          db.prepare('PRAGMA foreign_key_check').get()
+        ) {
+          throw new Error('Invalid conversation database');
+        }
         db.prepare('SELECT cursor, wanted, notes FROM memories LIMIT 0').get();
         db.prepare('SELECT owner, id FROM tasks LIMIT 0').get();
         db.prepare('SELECT owner, id, send_at FROM scheduled_messages LIMIT 0').get();
         db.prepare('SELECT message_id, emoji FROM reactions LIMIT 0').get();
+        db.prepare('SELECT media_status, media_text FROM messages LIMIT 0').get();
       } else if (name === 'wa-session.db') {
         const row = db.prepare("SELECT json_extract(value, '$.me.id') AS id FROM creds WHERE key='__creds__'").get();
         if (!row?.id || !db.prepare('SELECT 1 FROM signal_keys LIMIT 1').get()) throw new Error('Missing paired session');
       }
     });
   }
-  return inspect(path.join(dir, 'budget.db'), db => db.prepare(`
+  return inspect(path.join(dir, 'budget.db'), (db) => db.prepare(`
     SELECT month, COUNT(*) AS entries, SUM(CASE WHEN status='reserved' THEN reserved_micros ELSE actual_micros END) AS micros
     FROM budget_ledger WHERE status <> 'released' GROUP BY month ORDER BY month`).all());
 }
@@ -46,7 +51,7 @@ export async function snapshot(dir: string, conversations: DatabaseSync, session
 
 /** Run with the source stopped. Always create a new destination, never reset the original. */
 export async function exportState(source: string, destination: string, fresh: boolean) {
-  const expected = verifyState(source);
+  const expected = verifyState(source, { includeConversations: !fresh });
   mkdirSync(destination, { mode: 0o700 });
   const runtime = path.join(destination, 'runtime');
   mkdirSync(runtime, { mode: 0o700 });

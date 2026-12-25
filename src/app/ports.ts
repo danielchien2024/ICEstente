@@ -1,7 +1,7 @@
-import type { TokenUsage } from '../budget/pricing.ts';
+import type { TokenUsage } from '../budget.ts';
 import type { GeneratedFileSpec } from '../domain/file-gen.ts';
 import type { BotIdentity } from '../domain/interaction.ts';
-import type { ScheduleSpec, ScheduleTarget } from '../domain/schedules.ts';
+import type { ScheduleSpec, ScheduleTarget } from '../domain/personal.ts';
 import type { ChatType, DetectedLang, Intent, Lang, PersonRef, StoredMessage } from '../domain/types.ts';
 
 export interface Clock {
@@ -42,9 +42,7 @@ export interface WhatsAppPort {
   /** Returns current group subject and participants, or null when metadata is temporarily unavailable. */
   getGroupMetadata(chatId: string): Promise<GroupInfo | null>;
   leaveGroup(chatId: string): Promise<void>;
-  /** Downloads an audio payload into memory (never requires persistent media files on disk). */
-  downloadAudio(mediaRef: string): Promise<{ bytes: Uint8Array; mimeType: string } | null>;
-  /** Downloads an image or document payload into memory on demand (never persisted on disk), aborting if `maxBytes` is exceeded. */
+  /** Downloads an audio, image, or document payload into memory (never persisted on disk), aborting if `maxBytes` is exceeded. */
   downloadMedia(mediaRef: string, opts?: { maxBytes?: number }): Promise<{ bytes: Uint8Array; mimeType: string } | null>;
   sendMessage(chatId: string, text: string, opts?: { replyToWaId?: string }): Promise<{ waId: string; suppressed?: boolean }>;
   /** Sends a generated document payload from memory (respecting shadow mode). */

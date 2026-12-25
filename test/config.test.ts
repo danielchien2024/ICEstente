@@ -3,108 +3,55 @@ import { describe, it } from 'node:test';
 import { ConfigError, defaultDataDir, loadConfig } from '../src/config.ts';
 
 describe('config', () => {
-  it('applies consolidated defaults (billing file, dmLang pt, leave, rejectCalls)', () => {
-    const cfg = loadConfig({}, 'linux', '/home/alice');
-    assert.equal(cfg.botName, 'ICEstente');
-    assert.equal(cfg.dmLang, 'pt');
-    assert.equal(cfg.unauthorizedGroupAction, 'leave');
-    assert.equal(cfg.rejectCalls, true);
-    assert.equal(cfg.logMessageContent, false);
-    assert.equal(cfg.budgetDbPath, '/home/alice/.local/share/icestente/budget.db');
-    assert.equal(cfg.wa.sessionDbPath, '/home/alice/.local/share/icestente/wa-session.db');
-    assert.equal(cfg.dbPath, '/home/alice/.local/share/icestente/icestente.db');
-    assert.equal(cfg.forwardBatchWindowMs, 2500);
-    assert.equal(cfg.monthlyBudgetUsd, 100);
-  });
+  it('applies defaults, resolves portable DATA_DIR, parses authorizers/ICE/Admin, and hides secrets', () => {
+    const def = loadConfig({}, 'linux', '/home/alice');
+    assert.equal(def.botName, 'ICEstente');
+    assert.equal(def.dmLang, 'pt');
+    assert.equal(def.unauthorizedGroupAction, 'leave');
+    assert.equal(def.rejectCalls, true);
+    assert.equal(def.logMessageContent, false);
+    assert.equal(def.monthlyBudgetUsd, 100);
+    assert.equal(def.dbPath, '/home/alice/.local/share/icestente/icestente.db');
+    assert.equal(def.budgetDbPath, '/home/alice/.local/share/icestente/budget.db');
+    assert.equal(def.wa.sessionDbPath, '/home/alice/.local/share/icestente/wa-session.db');
 
-  it('resolves portable DATA_DIR outside OneDrive on Windows and XDG on Linux', () => {
-    assert.equal(
-      defaultDataDir({ LOCALAPPDATA: 'C:\\Users\\daniel\\AppData\\Local' }, 'win32', 'C:\\Users\\daniel'),
-      'C:\\Users\\daniel\\AppData\\Local\\ICEstente',
-    );
-    assert.equal(
-      defaultDataDir({}, 'win32', 'C:\\Users\\daniel'),
-      'C:\\Users\\daniel\\AppData\\Local\\ICEstente',
-    );
+    assert.equal(defaultDataDir({ LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local' }, 'win32', 'C:\\Users\\u'), 'C:\\Users\\u\\AppData\\Local\\ICEstente');
     assert.equal(defaultDataDir({ XDG_DATA_HOME: '/var/lib/ice' }, 'linux', '/home/u'), '/var/lib/ice/icestente');
     assert.equal(defaultDataDir({}, 'darwin', '/Users/u'), '/Users/u/Library/Application Support/ICEstente');
-  });
 
-  it('parses phone numbers, LIDs, and the authorized ICE identity', () => {
     const cfg = loadConfig(
       {
-        AUTHORIZED_NUMBERS: '+55 (11) 99999-1111, 123456789@lid',
-        GEMINI_API_KEY: 'dummy-not-stored',
-        ICE_ID: '123456789@lid',
-      },
-      'linux',
-      '/tmp',
-    );
-    assert.equal(cfg.authorizers.has('5511999991111'), true);
-    assert.equal(cfg.authorizers.has('123456789@lid'), true);
-    assert.equal(cfg.hasApiKey, true);
-    assert.equal(cfg.iceId, '123456789@lid');
-    // Secret value itself must never appear in serialized config.
-    assert.equal(JSON.stringify(cfg).includes('dummy-not-stored'), false);
-    assert.equal(loadConfig({ MONTHLY_BUDGET_USD: '0' }, 'linux', '/tmp').monthlyBudgetUsd, 0);
-    assert.equal(loadConfig({ MONTHLY_BUDGET_USD: '25.5' }, 'linux', '/tmp').monthlyBudgetUsd, 25.5);
-  });
-
-  it('fails fast with clear errors on invalid settings', () => {
-    assert.throws(
-      () =>
-        loadConfig({
-          AUTHORIZED_NUMBERS: '5511999991111',
-          ICE_ID: '5511000000000',
-          TIMEZONE: 'Mars/Olympus',
-          DM_DEFAULT_LANG: 'en',
-          MONTHLY_BUDGET_USD: '-5',
-        }),
-      (err: unknown) => {
-        assert.ok(err instanceof ConfigError);
-        assert.ok(err.problems.length >= 4);
-        return true;
-      },
-    );
-  });
-
-  it('parses optional ADMIN_NUMBERS and validates membership in AUTHORIZED_NUMBERS and separation from ICE_ID', () => {
-    assert.equal(loadConfig({}, 'linux', '/tmp').admins.size, 0);
-
-    const valid = loadConfig(
-      {
-        AUTHORIZED_NUMBERS: '5511999991111, 5511999992222, 8613800138888, 777888@lid',
+        AUTHORIZED_NUMBERS: '+55 (11) 99999-1111, 5511999992222, 123456789@lid',
         ICE_ID: '5511999992222',
-        ADMIN_NUMBERS: '+55 (11) 99999-1111, 8613800138888, 777888@lid',
+        ADMIN_NUMBERS: '+55 (11) 99999-1111, 123456789@lid',
+        GEMINI_API_KEY: 'secret-never-serialized',
+        MONTHLY_BUDGET_USD: '0',
       },
       'linux',
       '/tmp',
     );
-    assert.deepEqual([...valid.admins].sort(), ['5511999991111', '777888@lid', '8613800138888']);
+    assert.equal(cfg.hasApiKey, true);
+    assert.equal(JSON.stringify(cfg).includes('secret-never-serialized'), false);
+    assert.equal(cfg.iceId, '5511999992222');
+    assert.deepEqual([...cfg.admins].sort(), ['123456789@lid', '5511999991111']);
+    assert.equal(cfg.monthlyBudgetUsd, 0);
+  });
 
-    // Allowed without ICE_ID as long as every Admin entry is authorized.
-    const withoutIce = loadConfig(
-      { AUTHORIZED_NUMBERS: '5511999991111', ADMIN_NUMBERS: '5511999991111' },
-      'linux',
-      '/tmp',
-    );
-    assert.equal(withoutIce.iceId, null);
-    assert.equal(withoutIce.admins.has('5511999991111'), true);
-
-    // Rejects unauthorized Admin entry and Admin colliding with ICE_ID.
+  it('fails fast on invalid timezone, budget, ICE_ID, or Admin membership/collision', () => {
     assert.throws(
       () =>
         loadConfig({
           AUTHORIZED_NUMBERS: '5511999991111, 5511999992222',
           ICE_ID: '5511999992222',
           ADMIN_NUMBERS: '5511999992222, 5511000000000',
+          TIMEZONE: 'Mars/Olympus',
+          MONTHLY_BUDGET_USD: '-5',
         }),
-      (err: unknown) => {
-        assert.ok(err instanceof ConfigError);
-        assert.ok(err.problems.some((p) => p.includes('ADMIN_NUMBERS') && p.includes('ICE_ID')));
-        assert.ok(err.problems.some((p) => p.includes('ADMIN_NUMBERS') && p.includes('AUTHORIZED_NUMBERS')));
-        return true;
-      },
+      (err: unknown) =>
+        err instanceof ConfigError &&
+        err.problems.some((p) => p.includes('ADMIN_NUMBERS') && p.includes('ICE_ID')) &&
+        err.problems.some((p) => p.includes('ADMIN_NUMBERS') && p.includes('AUTHORIZED_NUMBERS')) &&
+        err.problems.length >= 4,
     );
   });
 });

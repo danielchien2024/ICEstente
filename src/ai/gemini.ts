@@ -14,10 +14,11 @@ import {
   type TranscribeInput,
   type TranscribeOutput,
 } from '../app/ports.ts';
-import type { TokenUsage } from '../budget/pricing.ts';
+import type { TokenUsage } from '../budget.ts';
 import { parseGeneratedFileSpec } from '../domain/file-gen.ts';
 import { createLocalClock, type LocalClock } from '../domain/local-clock.ts';
-import { parseScheduleSpec } from '../domain/schedules.ts';
+import { isMediaAttachmentKind } from '../domain/media.ts';
+import { parseScheduleSpec } from '../domain/personal.ts';
 import { detectLang, estimateTokens, sliceUtf16Safe } from '../domain/text.ts';
 import type { DetectedLang } from '../domain/types.ts';
 import {
@@ -308,11 +309,11 @@ export class GeminiLlmAdapter implements LlmPort {
       'No privado registre apenas fatos sustentados pelas declarações do próprio solicitante. Diferencie encaminhamento e fala própria.',
       'Mantenha ICE em caracteres latinos. Retorne a lista completa revisada ou null quando nada mudou.',
     ].join(' ');
-    const contents = JSON.stringify({ scope: input.scope, previous: input.notes, messages: input.messages.map(m => ({
+    const contents = JSON.stringify({ scope: input.scope, previous: input.notes, messages: input.messages.map((m) => ({
       id: m.id, date: this.localClock.formatDateTime(m.timestamp), sender: m.senderName ?? m.senderId,
-      forwarded: m.isForwarded, text: m.text, transcript: m.transcript,
+      forwarded: m.isForwarded, text: m.text, transcript: m.kind === 'audio' ? m.mediaText : null,
       ...(m.mediaName ? { fileName: m.mediaName } : {}),
-      ...(m.mediaExtract ? { mediaExtract: m.mediaExtract } : {}),
+      ...(isMediaAttachmentKind(m.kind) && m.mediaText ? { mediaExtract: m.mediaText } : {}),
     })) });
     const res = await this.call({ model: input.model, contents, config: {
       systemInstruction: instruction, temperature: 0, maxOutputTokens: input.maxOutputTokens,

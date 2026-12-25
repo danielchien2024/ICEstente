@@ -1,13 +1,98 @@
 import type { Config } from '../config.ts';
-import { mediaExtractSummary } from '../domain/media.ts';
+import { isMediaAttachmentKind, mediaExtractSummary } from '../domain/media.ts';
 import { estimateTokens, fold } from '../domain/text.ts';
-import type { Intent, StoredMessage } from '../domain/types.ts';
-import { buildFtsQuery, extractTerms } from './search.ts';
+import type { Intent, StoredMessage, TargetRef } from '../domain/types.ts';
 import type { Store, StoredNote } from './store.ts';
 
+/**
+ * Bilingual FTS5 lexical search, selective context retrieval, and focused-document detection.
+ *
+ * Chinese has no spaces, so each Han character is indexed as its own token and
+ * queried as a phrase ("合 同"), matching 1–2 char terms (钱, 合同).
+ * Portuguese words are matched accent-insensitively with stemmed prefix queries.
+ */
+
+const HAN_CHAR_G = /([\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])/gu;
+const HAN_RUN_G = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+/gu;
+const WORD_G = /[\p{L}\p{N}]+/gu;
+
+const PT_STOPWORDS = new Set(
+  (
+    'a o e é de da do das dos em no na nos nas um uma uns umas para pra por com sem que se ele ela eles elas ' +
+    'eu tu voce voces nos isso isto esse essa este esta aquele aquela ao aos as os mas ou como mais muito ' +
+    'ja nao sim foi ser ter tem sao esta estao vai vou the and sobre qual quais quando onde quem porque ' +
+    'disse falou dizer sobre ontem hoje amanha aqui la tambem entao ate seu sua seus suas meu minha'
+  ).split(/\s+/),
+);
+
+const ZH_STOPCHARS = new Set('的了是我你他她它在吗呢吧啊和也就都这那有不个们么什'.split(''));
+
 const SEARCH_LIMIT = 20;
-/** Dedicated token margin for full extracted media (outside the 6,000-token ordinary conversation budget). */
+/** Dedicated token margin for full extracted images/documents (outside the ordinary conversation budget). */
 const FULL_MEDIA_TOKEN_BUDGET = 24_000;
+
+/** Normalizes text for FTS5 indexing: spaces around each Han character. */
+export function toIndexText(text: string): string {
+  return text.replace(HAN_CHAR_G, ' $1 ').replace(/\s+/g, ' ').trim();
+}
+
+/** Extracts candidate search terms from free text (Han runs and meaningful words). */
+export function extractTerms(text: string): string[] {
+  const terms = new Set<string>();
+  for (const run of text.match(HAN_RUN_G) ?? []) terms.add(run);
+  const latinOnly = text.replace(HAN_RUN_G, ' ');
+  for (const w of latinOnly.match(WORD_G) ?? []) {
+    const f = fold(w);
+    if (f.length >= 3 && !PT_STOPWORDS.has(f)) terms.add(f);
+    else if (/^\d{2,}$/.test(f)) terms.add(f);
+  }
+  return [...terms];
+}
+
+const quote = (s: string): string => `"${s.replace(/"/g, '""')}"`;
+const spaced = (han: string): string => [...han].join(' ');
+
+function stemLatin(word: string): string {
+  if (word.length >= 6 && /(oes|aes|ais|eis|ao)$/u.test(word)) {
+    return word.replace(/(oes|aes|ais|eis|ao)$/u, '');
+  }
+  if (word.length >= 5 && /([rsz])es$/u.test(word)) {
+    return word.replace(/([rsz])es$/u, '$1');
+  }
+  let stem = word;
+  if (stem.length >= 5 && stem.endsWith('s')) stem = stem.slice(0, -1);
+  if (stem.length >= 5 && (stem.endsWith('a') || stem.endsWith('o'))) stem = stem.slice(0, -1);
+  return stem;
+}
+
+/** Builds an FTS5 OR query from terms (splitting long Han runs into bigrams). */
+export function buildFtsQuery(terms: readonly string[], maxClauses = 40): string | null {
+  const clauses = new Set<string>();
+  for (const term of terms) {
+    for (const run of term.match(HAN_RUN_G) ?? []) {
+      const chars = [...run];
+      if (chars.length <= 4) {
+        if (chars.length === 1 && ZH_STOPCHARS.has(run)) continue;
+        clauses.add(quote(spaced(run)));
+      } else {
+        for (let i = 0; i < chars.length - 1; i++) {
+          const a = chars[i] ?? '';
+          const b = chars[i + 1] ?? '';
+          if (ZH_STOPCHARS.has(a) && ZH_STOPCHARS.has(b)) continue;
+          clauses.add(quote(`${a} ${b}`));
+        }
+      }
+    }
+    const latin = term.replace(HAN_RUN_G, ' ');
+    for (const w of latin.match(WORD_G) ?? []) {
+      const f = fold(w);
+      if (f.length < 2 || PT_STOPWORDS.has(f)) continue;
+      clauses.add(`${quote(stemLatin(f))}*`);
+    }
+  }
+  if (clauses.size === 0) return null;
+  return [...clauses].slice(0, maxClauses).join(' OR ');
+}
 
 interface FullMediaBudgetState {
   fullMediaIds: Set<number>;
@@ -29,23 +114,24 @@ interface RetrievalInput {
 
 function matchesTopic(text: string, terms: readonly string[]): boolean {
   const normalized = fold(text);
-  return terms.some(term => normalized.includes(term));
+  return terms.some((term) => normalized.includes(term));
 }
 
+function hasHumanAttachmentExtract(message: StoredMessage): boolean {
+  return !message.isBot && isMediaAttachmentKind(message.kind) && Boolean(message.mediaText?.trim());
+}
+
+/** Audio transcripts stay integral; human images/documents use only their short summary in background history. */
 function summaryBody(message: StoredMessage): string {
-  const extract = message.isBot ? message.mediaExtract : mediaExtractSummary(message.mediaExtract);
-  return [message.mediaName, message.text, message.transcript, extract].filter(Boolean).join(' ');
+  const mediaPart = hasHumanAttachmentExtract(message) ? mediaExtractSummary(message.mediaText) : message.mediaText;
+  return [message.mediaName, message.text, mediaPart].filter(Boolean).join(' ');
 }
 
 function fullBody(message: StoredMessage): string {
-  return [message.mediaName, message.text, message.transcript, message.mediaExtract].filter(Boolean).join(' ');
+  return [message.mediaName, message.text, message.mediaText].filter(Boolean).join(' ');
 }
 
-function hasHumanExtract(message: StoredMessage): boolean {
-  return !message.isBot && Boolean(message.mediaExtract?.trim());
-}
-
-/** Single admission & token-accounting gate for promoting an extracted human media item into the dedicated full-media margin. */
+/** Single admission & token-accounting gate for promoting an extracted human image/document into the dedicated full-media margin. */
 function chargeFullMedia(
   state: FullMediaBudgetState,
   m: StoredMessage,
@@ -53,9 +139,9 @@ function chargeFullMedia(
   group: string | undefined,
   required = false,
 ): number | null {
-  if (!hasHumanExtract(m) || state.fullMediaIds.has(m.id)) return 0;
+  if (!hasHumanAttachmentExtract(m) || state.fullMediaIds.has(m.id)) return 0;
   const cost = prevInContext
-    ? Math.max(0, estimateTokens(m.mediaExtract) - estimateTokens(hasHumanExtract(prevInContext) ? mediaExtractSummary(prevInContext.mediaExtract) : null))
+    ? Math.max(0, estimateTokens(m.mediaText) - estimateTokens(hasHumanAttachmentExtract(prevInContext) ? mediaExtractSummary(prevInContext.mediaText) : null))
     : 14 + estimateTokens(fullBody(m)) + estimateTokens(group);
   if (!required && state.fullMediaTokens > 0 && state.fullMediaTokens + cost > FULL_MEDIA_TOKEN_BUDGET) return null;
   state.fullMediaIds.add(m.id);
@@ -93,6 +179,65 @@ export function mergeFullMedia(
   ctx.messages = [...byId.values()].sort((a, b) => a.timestamp - b.timestamp || a.id - b.id);
 }
 
+/** Identifies readable documents currently in focus (direct targets, prior bot reply/sources, adjacent upload, or promoted context). */
+export function findFocusedDocuments(
+  store: Store,
+  input: {
+    triggerId: number;
+    hasQuote: boolean;
+    targetRef: TargetRef;
+    targets: readonly StoredMessage[];
+    priorReply?: StoredMessage;
+    personalChatIds: readonly string[];
+    contextualExtractedDocs: boolean;
+    contextMessages: readonly StoredMessage[];
+    fullMediaIds: ReadonlySet<number>;
+    readable: (m: StoredMessage) => boolean;
+  },
+): { focusedDocs: StoredMessage[]; hasDocument: boolean } {
+  const { triggerId, hasQuote, targetRef, targets, priorReply, personalChatIds, contextualExtractedDocs, contextMessages, fullMediaIds, readable } = input;
+  const priorReq = priorReply ? store.requestByResponseMessage(priorReply.id) : null;
+  const isReadableDoc = (m: StoredMessage | null | undefined): m is StoredMessage =>
+    Boolean(m && m.kind === 'document' && m.mediaStatus !== 'skipped' && readable(m));
+
+  const latestBefore = personalChatIds
+    .map((id) => store.recentBefore(id, triggerId, 1)[0])
+    .filter((m): m is StoredMessage => Boolean(m))
+    .sort((a, b) => b.timestamp - a.timestamp || b.id - a.id)[0];
+
+  const directReplyToBot = Boolean(priorReply && targets.some((m) => m.isBot && m.id === priorReply.id));
+  const adjacentPriorReply = Boolean(priorReply && latestBefore?.id === priorReply.id);
+  const focusedById = new Map<number, StoredMessage>();
+  const addFocused = (m: StoredMessage | null | undefined) => {
+    if (isReadableDoc(m) && !focusedById.has(m.id)) focusedById.set(m.id, m);
+  };
+
+  if (priorReq?.targetMessageId && (directReplyToBot || adjacentPriorReply)) {
+    addFocused(store.getMessage(priorReq.targetMessageId));
+  }
+  if (!hasQuote && targetRef.kind === 'none' && targets.length === 0 && latestBefore && !latestBefore.isBot) {
+    addFocused(latestBefore);
+  }
+  if (priorReq && (directReplyToBot || (adjacentPriorReply && priorReply?.kind === 'document'))) {
+    for (const doc of priorReq.sources
+      .map((id) => store.getMessage(id))
+      .filter((m): m is StoredMessage => isReadableDoc(m) && !m.isBot && Boolean(m.mediaText))
+      .sort((a, b) => b.timestamp - a.timestamp || b.id - a.id)) {
+      addFocused(doc);
+    }
+  }
+
+  const focusedDocs = [...focusedById.values()];
+  const hasDocument =
+    (priorReply?.kind === 'document' && (directReplyToBot || adjacentPriorReply)) ||
+    targets.some((m) => m.kind === 'document') ||
+    contextualExtractedDocs ||
+    contextMessages.some((m) => m.kind === 'document' && fullMediaIds.has(m.id)) ||
+    focusedDocs.length > 0;
+
+  return { focusedDocs, hasDocument };
+}
+
 /** Keep the evidence for each note even when the original itself does not need to be quoted. */
 export function retrieveContext(store: Store, cfg: Config['retrieval'], input: RetrievalInput) {
   const { triggerMessage, intent, terms, targets = [], priorReply, ice } = input;
@@ -120,7 +265,7 @@ export function retrieveContext(store: Store, cfg: Config['retrieval'], input: R
     }
     const baseCost = 14 + estimateTokens(summaryBody(m)) + estimateTokens(group);
     if (!required && conversationTokens + baseCost > cfg.contextTokenBudget) {
-      if (!fullMedia || !hasHumanExtract(m)) return;
+      if (!fullMedia || !hasHumanAttachmentExtract(m)) return;
       if (chargeFullMedia(fullState, m, undefined, group, false) === null) return;
       if (group) groupNames[m.chatId] = group;
       picked.set(m.id, m);
@@ -143,22 +288,24 @@ export function retrieveContext(store: Store, cfg: Config['retrieval'], input: R
   const prior = priorReply && store.requestByResponseMessage(priorReply.id);
 
   const markRelevance = (scope: string, notes: readonly StoredNote[]) =>
-    notes.map(note => ({ scope, note, relevant: matchesTopic(note.text, terms) }));
+    notes.map((note) => ({ scope, note, relevant: matchesTopic(note.text, terms) }));
   const notes = markRelevance(chatId, input.notes ?? []);
   const query = history ? buildFtsQuery(terms) : null;
-  const hits = query && ice?.groups.size ? store.search([...ice.groups.keys()], query, SEARCH_LIMIT, {
-    audience: ice.id, terms, since: triggerMessage.timestamp - 86_400_000,
-  }) : [];
-  const related = new Set(hits.map(m => m.chatId));
+  const hits = query && ice?.groups.size
+    ? store.search([...ice.groups.keys()], query, SEARCH_LIMIT, {
+        audience: ice.id, terms, since: triggerMessage.timestamp - 86_400_000,
+      })
+    : [];
+  const related = new Set(hits.map((m) => m.chatId));
   if (ice && history) {
     for (const id of prior?.sources ?? []) {
       const origin = store.getMessage(id)?.chatId;
       if (origin && ice.groups.has(origin)) related.add(origin);
     }
     for (const scope of ice.groups.keys()) {
-      const visible = store.memory(scope)?.notes.filter(note => note.audience === ice.id) ?? [];
+      const visible = store.memory(scope)?.notes.filter((note) => note.audience === ice.id) ?? [];
       const candidates = markRelevance(scope, visible);
-      if (ice.named.includes(scope) || candidates.some(n => n.relevant)) related.add(scope);
+      if (ice.named.includes(scope) || candidates.some((n) => n.relevant)) related.add(scope);
       if (related.has(scope)) notes.push(...candidates);
     }
   }
@@ -169,7 +316,7 @@ export function retrieveContext(store: Store, cfg: Config['retrieval'], input: R
   let latestPersonalHuman: StoredMessage | null = null;
   for (const id of personalChats) {
     const window = store.recentBefore(id, triggerMessage.id, recentLimit, undefined);
-    const lastHuman = window.findLast(m => !m.isBot) ?? null;
+    const lastHuman = window.findLast((m) => !m.isBot) ?? null;
     if (
       lastHuman &&
       (!latestPersonalHuman ||
@@ -184,14 +331,14 @@ export function retrieveContext(store: Store, cfg: Config['retrieval'], input: R
   for (const id of related) {
     if (personalChats.includes(id)) continue;
     const window = store.recentBefore(id, triggerMessage.id, recentLimit, ice?.id);
-    add(window.findLast(m => !m.isBot) ?? null);
+    add(window.findLast((m) => !m.isBot) ?? null);
     recent.push(...window);
   }
 
   const originals: StoredMessage[] = [];
   notes.sort((a, b) => Number(b.relevant) - Number(a.relevant));
   for (const { scope, note, relevant } of notes) {
-    const sources = note.sources.map(id => store.getMessage(id));
+    const sources = note.sources.map((id) => store.getMessage(id));
     if (!sources.every((m): m is StoredMessage => !!m && readable(m))) continue;
     const line = `[${ice?.groups.get(scope) ?? 'conversa'} #${note.sources.join(',#')}] ${note.text}`;
     const cost = estimateTokens(line);
@@ -220,8 +367,8 @@ export function retrieveContext(store: Store, cfg: Config['retrieval'], input: R
     if (query) {
       for (const m of store.search(personalChats, query, SEARCH_LIMIT)) add(m, { fullMedia: true });
     }
-    // Only quoted, previous and forwarded content adds terms beyond the request itself (summary only for media).
-    const extra = targets.filter(m => m.id !== triggerMessage.id || m.isForwarded).flatMap(m => extractTerms(summaryBody(m)));
+    // Only quoted, previous and forwarded content adds terms beyond the request itself (summary only for human attachments).
+    const extra = targets.filter((m) => m.id !== triggerMessage.id || m.isForwarded).flatMap((m) => extractTerms(summaryBody(m)));
     const extraQuery = extra.length ? buildFtsQuery(extra) : null;
     if (extraQuery) for (const m of store.search(personalChats, extraQuery, SEARCH_LIMIT)) add(m);
   }

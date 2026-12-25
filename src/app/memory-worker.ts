@@ -1,13 +1,11 @@
+import { callPaid, GEMINI_MODEL, type BudgetLedger } from '../budget.ts';
 import type { Config } from '../config.ts';
-import type { BudgetLedger } from '../budget/ledger.ts';
-import { GEMINI_MODEL } from '../budget/pricing.ts';
-import { mediaExtractSummary } from '../domain/media.ts';
+import { isMediaAttachmentKind, mediaExtractSummary } from '../domain/media.ts';
 import { estimateTokens } from '../domain/text.ts';
 import type { StoredMessage } from '../domain/types.ts';
 import type { Store, StoredNote } from '../memory/store.ts';
 import type { AuthService } from './auth-service.ts';
 import type { Clock, LlmPort, Logger } from './ports.ts';
-import { callPaid } from './paid-call.ts';
 
 /** Durable watermarks live in SQLite. Only wakeups and the single running worker are in memory. */
 export class MemoryWorker {
@@ -21,7 +19,7 @@ export class MemoryWorker {
     if (this.deps.paused()) return;
     for (const key of scope ? [scope] : this.deps.store.pendingMemories()) this.queued.add(key);
     if (this.running || !this.queued.size) return;
-    this.running = new Promise<void>(resolve => setImmediate(resolve)).then(async () => {
+    this.running = new Promise<void>((resolve) => setImmediate(resolve)).then(async () => {
       while (this.queued.size && !this.deps.paused()) {
         const key = this.queued.values().next().value!;
         this.queued.delete(key);
@@ -56,7 +54,7 @@ export class MemoryWorker {
       if (isAdminScope) return auth.isAdmin({ jid: state.chatId });
       return false;
     };
-    if (!await authorized()) return false;
+    if (!(await authorized())) return false;
     const delta = store.memoryDelta(scope, state.cursor, state.wanted, Math.max(1, config.retrieval.recentMessages));
     const messages: StoredMessage[] = [];
     let next = state.cursor;
@@ -72,20 +70,21 @@ export class MemoryWorker {
           continue;
         }
       }
-      const summaryExtract = item.message.isBot
-        ? item.message.mediaExtract
-        : mediaExtractSummary(item.message.mediaExtract);
+      // Audio transcripts stay integral; human images/documents pass only their short top summary.
+      const mediaText =
+        !item.message.isBot && isMediaAttachmentKind(item.message.kind)
+          ? mediaExtractSummary(item.message.mediaText)
+          : item.message.mediaText;
       const cost =
         36 +
         estimateTokens(item.message.mediaName) +
         estimateTokens(item.message.text) +
-        estimateTokens(item.message.transcript) +
-        estimateTokens(summaryExtract);
+        estimateTokens(mediaText);
       if (messages.length && inputTokens + cost > config.retrieval.contextTokenBudget) break;
       inputTokens += cost;
       next = item.seq;
       const projected = auth.contextMessage(item.message);
-      messages.push(summaryExtract !== projected.mediaExtract ? { ...projected, mediaExtract: summaryExtract } : projected);
+      messages.push(mediaText !== projected.mediaText ? { ...projected, mediaText } : projected);
     }
     if (!messages.length) {
       store.saveMemory(scope, state.cursor, next > state.cursor ? next : state.wanted, state.notes);
@@ -97,9 +96,9 @@ export class MemoryWorker {
     // An all-visible delta can produce private-readable notes again after ICE rejoins.
     // Keep older restricted notes in the group's memory but outside this generation.
     const ice = config.iceId;
-    const shareable = !personal && !!ice && messages.every(m => store.wasVisible(m.id, ice));
-    const selected = shareable ? state.notes.filter(n => n.audience === ice) : state.notes;
-    const retained = shareable ? state.notes.filter(n => n.audience !== ice) : [];
+    const shareable = !personal && !!ice && messages.every((m) => store.wasVisible(m.id, ice));
+    const selected = shareable ? state.notes.filter((n) => n.audience === ice) : state.notes;
+    const retained = shareable ? state.notes.filter((n) => n.audience !== ice) : [];
     const previous = selected.map(({ text, sources }) => ({ text, sources }));
     const step = await callPaid(budget, clock, authorized, { admitted: false, costMicros: 0 }, {
       task: 'consolidate', model, passive: true, estimate: { inputTokens, outputTokens: maxOutputTokens },
@@ -109,17 +108,17 @@ export class MemoryWorker {
       log.warn('memory.deferred', { scope, reason: step.kind });
       return false;
     }
-    if (!await authorized()) return false;
-    const valid = new Set([...messages.map(m => m.id), ...selected.flatMap(n => n.sources)]);
+    if (!(await authorized())) return false;
+    const valid = new Set([...messages.map((m) => m.id), ...selected.flatMap((n) => n.sources)]);
     const notes = step.output.notes ?? selected;
-    if (!notes.every(n => n.text.trim() && n.sources.length && n.sources.every(id => valid.has(id)))) {
+    if (!notes.every((n) => n.text.trim() && n.sources.length && n.sources.every((id) => valid.has(id)))) {
       log.warn('memory.invalid_sources', { scope });
       return false;
     }
     // A note rewritten from mixed-access inputs stays local even if the model omits one citation.
     const stored: StoredNote[] = step.output.notes === null ? state.notes : retained.concat(notes.map(({ text, sources }) => {
-      const unchanged = selected.find(n => n.text === text && n.sources.length === sources.length &&
-        sources.every(id => n.sources.includes(id)));
+      const unchanged = selected.find((n) => n.text === text && n.sources.length === sources.length &&
+        sources.every((id) => n.sources.includes(id)));
       return unchanged ?? (shareable ? { text, sources, audience: ice } : { text, sources });
     }));
     if (!store.saveMemory(scope, state.cursor, next, stored)) return false;

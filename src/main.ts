@@ -1,9 +1,8 @@
 import { existsSync } from 'node:fs';
 import { GeminiLlmAdapter } from './ai/gemini.ts';
-import { GEMINI_MODEL } from './budget/pricing.ts';
 import { ICEstenteEngine } from './app/engine.ts';
 import { LlmError, systemClock, type LlmPort } from './app/ports.ts';
-import { BudgetLedger } from './budget/ledger.ts';
+import { BudgetLedger, GEMINI_MODEL } from './budget.ts';
 import { loadConfig } from './config.ts';
 import { managedConfig, supervise } from './ops/managed.ts';
 import { openDatabase } from './memory/database.ts';

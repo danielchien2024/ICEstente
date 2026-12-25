@@ -1,9 +1,10 @@
 import type { Config } from '../config.ts';
-import { evaluateGroupAccess, isAuthorizer, type ResolvedPerson } from '../domain/authorization.ts';
-import { normalizeJid, phoneJid, refIds } from '../domain/identity.ts';
+import { evaluateGroupAccess, isAuthorizer, normalizeJid, phoneJid, refIds, type ResolvedPerson } from '../domain/identity.ts';
 import type { ParticipantRole, PersonRef, StoredMessage } from '../domain/types.ts';
 import { ADMIN_MEMORY_SCOPE, type ChatRow, type ChatStatus, type ResolvedIdentity, type Store } from '../memory/store.ts';
 import type { Clock, Logger, WhatsAppPort } from './ports.ts';
+
+export type AccessScope = 'local' | 'ice' | 'admin';
 
 interface DirectAuthResult {
   authorized: boolean;
@@ -31,9 +32,8 @@ interface TransientGroupState {
  * Presence-based authorization manager:
  * - A group is active iff at least one confirmed authorizer is present.
  * - Uncertainty (missing metadata or unresolved LIDs with no confirmed authorizer) suspends without leaving.
- * - Unauthorized groups enter `pending_leave` immediately and are only left after `leaveConfirmDelayMs`
- *   plus a fresh re-confirmation showing still no authorizer.
- * - Direct messages are processed exclusively for authorizers; everyone else is ignored.
+ * - Unauthorized groups enter `pending_leave` immediately and are left after `leaveConfirmDelayMs` + fresh recheck.
+ * - Direct messages are processed exclusively for authorizers, with unified scope rules for `local`, `ice`, and `admin`.
  */
 export class AuthService {
   private readonly store: Store;
@@ -146,37 +146,25 @@ export class AuthService {
     return !message.isBot && this.isIce({ jid: message.senderId }) ? { ...message, senderName: 'ICE' } : message;
   }
 
-  private async confirmIceGroup(chatId: string): Promise<boolean> {
-    return !!this.config.iceId && await this.isChatAuthorized(chatId) && this.store.hasIcePresence(chatId, this.config.iceId);
+  private async confirmScopedGroup(chatId: string, scope: 'ice' | 'admin'): Promise<boolean> {
+    if (!this.config.iceId) return false;
+    if (scope === 'admin' && this.config.admins.size === 0) return false;
+    if (!(await this.isChatAuthorized(chatId))) return false;
+    if (!this.store.hasIcePresence(chatId, this.config.iceId)) return false;
+    return scope === 'ice' || this.store.hasAdminPresence(chatId);
   }
 
-  private async confirmAdminGroup(chatId: string): Promise<boolean> {
-    return (
-      Boolean(this.config.iceId) &&
-      this.config.admins.size > 0 &&
-      (await this.isChatAuthorized(chatId)) &&
-      this.store.hasIcePresence(chatId, this.config.iceId!) &&
-      this.store.hasAdminPresence(chatId)
-    );
-  }
-
-  async iceGroups(): Promise<ChatRow[]> {
-    // Group activity and reconnects re-evaluate suspended groups independently of private requests.
+  /** Active groups readable by `scope` (`ice` = ICE present; `admin` = `Admin ∩ ICE`; `local` = none). */
+  async accessibleGroups(scope: AccessScope): Promise<ChatRow[]> {
+    if (scope === 'local' || !this.config.iceId) return [];
+    if (scope === 'admin' && this.config.admins.size === 0) return [];
     const groups = this.store.listGroups(['active']);
-    const confirmed = await Promise.all(groups.map(group => this.confirmIceGroup(group.id)));
-    return groups.filter((_, i) => confirmed[i]);
-  }
-
-  /** Active groups with confirmed co-presence of ICE and at least one Admin identifier (`Admin ∩ ICE`). */
-  async adminGroups(): Promise<ChatRow[]> {
-    if (!this.config.iceId || this.config.admins.size === 0) return [];
-    const groups = this.store.listGroups(['active']);
-    const confirmed = await Promise.all(groups.map(group => this.confirmAdminGroup(group.id)));
+    const confirmed = await Promise.all(groups.map((g) => this.confirmScopedGroup(g.id, scope)));
     return groups.filter((_, i) => confirmed[i]);
   }
 
   /** Authorize every original source of earlier private replies as well as the selected messages. */
-  evidence(chatId: string, scopeMode: 'local' | 'ice' | 'admin', groups: ReadonlyMap<string, string>) {
+  evidence(chatId: string, scope: AccessScope, groups: ReadonlyMap<string, string>) {
     const direct = this.store.getChat(chatId)?.type === 'direct';
     const checked = new Map<number, boolean>();
     const readable = (message: StoredMessage): boolean => {
@@ -184,30 +172,26 @@ export class AuthService {
       if (known !== undefined) return known;
       checked.set(message.id, false);
       let allowed = message.chatId === chatId;
-      if (!allowed && scopeMode === 'ice' && this.config.iceId) {
-        allowed = groups.has(message.chatId) && this.store.hasIcePresence(message.chatId, this.config.iceId) &&
-          this.store.wasVisible(message.id, this.config.iceId);
-        if (!allowed && !message.isBot && this.store.getChat(message.chatId)?.type === 'direct') {
-          allowed = this.isIce({ jid: message.chatId }) && this.isIce({ jid: message.senderId });
-        }
-      } else if (!allowed && scopeMode === 'admin') {
+      if (!allowed && scope !== 'local') {
         if (this.config.iceId && groups.has(message.chatId)) {
           allowed =
             this.store.hasIcePresence(message.chatId, this.config.iceId) &&
-            this.store.hasAdminPresence(message.chatId) &&
+            (scope === 'ice' || this.store.hasAdminPresence(message.chatId)) &&
             this.store.wasVisible(message.id, this.config.iceId);
         } else {
           const otherChat = this.store.getChat(message.chatId);
-          if (otherChat?.type === 'direct' && otherChat.status === 'active') {
-            allowed =
-              this.isAdmin({ jid: message.chatId }) &&
-              (message.isBot || this.isAdmin({ jid: message.senderId }));
+          if (otherChat?.type === 'direct') {
+            if (scope === 'ice') {
+              allowed = !message.isBot && this.isIce({ jid: message.chatId }) && this.isIce({ jid: message.senderId });
+            } else if (otherChat.status === 'active') {
+              allowed = this.isAdmin({ jid: message.chatId }) && (message.isBot || this.isAdmin({ jid: message.senderId }));
+            }
           }
         }
       }
       if (allowed && message.isBot && direct) {
         const req = this.store.requestByResponseMessage(message.id);
-        allowed = !!req && req.sources.every(id => {
+        allowed = !!req && req.sources.every((id) => {
           const original = this.store.getMessage(id);
           return !!original && readable(original);
         });
@@ -238,30 +222,25 @@ export class AuthService {
     return origins;
   }
 
-  /** Recheck the actual origins before each attempt and before sending. */
-  async canUseIceSources(chatId: string, groups: ReadonlyMap<string, string>, ids: readonly number[]): Promise<boolean> {
-    if (!await this.isChatAuthorized(chatId) || !this.isIce({ jid: chatId })) return false;
-    const sources = ids.map(id => this.store.getMessage(id));
+  /** Unified pre-call and pre-send authorization over chat and referenced source origins for `local`, `ice`, or `admin`. */
+  async canUseSources(
+    chatId: string,
+    scope: AccessScope,
+    groups: ReadonlyMap<string, string>,
+    ids: readonly number[],
+  ): Promise<boolean> {
+    if (scope === 'local') return this.isChatAuthorized(chatId);
+    const ownsChat = scope === 'ice' ? this.isIce({ jid: chatId }) : this.isAdmin({ jid: chatId });
+    if (!(await this.isChatAuthorized(chatId)) || !ownsChat) return false;
+    const sources = ids.map((id) => this.store.getMessage(id));
     const origins = this.collectSourceOrigins(ids);
-    const used = [...groups.keys()].filter(id => origins.has(id));
-    const confirmed = await Promise.all(used.map(id => this.confirmIceGroup(id)));
-    if (confirmed.includes(false)) return false;
-    const readable = this.evidence(chatId, 'ice', groups);
-    return this.isConnected() && sources.every(m => m && readable(m));
-  }
-
-  /** Recheck unified Admin DM and `Admin ∩ ICE` group origins before each attempt and before sending. */
-  async canUseAdminSources(chatId: string, groups: ReadonlyMap<string, string>, ids: readonly number[]): Promise<boolean> {
-    if (!await this.isChatAuthorized(chatId) || !this.isAdmin({ jid: chatId })) return false;
-    const sources = ids.map(id => this.store.getMessage(id));
-    const origins = this.collectSourceOrigins(ids);
-    const used = [...groups.keys()].filter(id => origins.has(id));
+    const used = [...groups.keys()].filter((id) => origins.has(id));
     if (used.length > 0) {
-      const confirmed = await Promise.all(used.map(id => this.confirmAdminGroup(id)));
+      const confirmed = await Promise.all(used.map((id) => this.confirmScopedGroup(id, scope)));
       if (confirmed.includes(false)) return false;
     }
-    const readable = this.evidence(chatId, 'admin', groups);
-    return this.isConnected() && sources.every(m => m && readable(m));
+    const readable = this.evidence(chatId, scope, groups);
+    return this.isConnected() && sources.every((m) => m && readable(m));
   }
 
   isConnected(): boolean {
@@ -274,7 +253,7 @@ export class AuthService {
     const chat = this.store.getChat(chatId);
     if (!chat) return false;
     if (chat.type === 'direct') return chat.status === 'active' && this.checkDirectSender({ jid: chatId }).authorized;
-    return await this.isGroupActive(chatId) && await this.checkGroupForMessage(chatId) === 'active';
+    return (await this.isGroupActive(chatId)) && (await this.checkGroupForMessage(chatId)) === 'active';
   }
 
   /** Checks whether a group is still authorized, awaiting any in-flight evaluation first. */
@@ -308,26 +287,20 @@ export class AuthService {
     return this.enqueueEval(chatId, () => this.runEvaluateGroup(chatId, opts));
   }
 
-  /**
-   * Handles membership changes (`remove`, `add`, `modify`):
-   * - Bot self-removal or events on an already-`left` group preserve `left` without calling `groupMetadata`.
-   * - `remove` records removed IDs and invalidates active freshness synchronously.
-   * - `add` clears removals and records added IDs briefly so stale `groupMetadata` cannot delay reactivation.
-   */
   async onParticipantsChanged(chatId: string, change?: ParticipantChange): Promise<ChatStatus> {
     if (!change) return this.evaluateGroup(chatId, { trigger: 'participants_changed' });
     const now = this.clock.now();
 
     if (change.action === 'remove') {
       const botRemoved = this.includesBot(change.participants, now);
-      if (change.participants.some(p => this.isIce(p)) || botRemoved) this.store.setIcePresence(chatId, null, now);
-      if (change.participants.some(p => this.isAdmin(p)) || botRemoved) this.store.setAdminPresence(chatId, false);
+      if (change.participants.some((p) => this.isIce(p)) || botRemoved) this.store.setIcePresence(chatId, null, now);
+      if (change.participants.some((p) => this.isAdmin(p)) || botRemoved) this.store.setAdminPresence(chatId, false);
       if (botRemoved) {
         this.transient.delete(chatId);
         return this.enqueueEval(chatId, async () => {
           const existing = this.store.ensureChat(chatId, 'group', null, now);
           if (existing.status !== 'left') {
-            this.store.setChatStatus(chatId, 'left', 'bot_removed', null, this.clock.now());
+            this.store.setChatStatus(chatId, 'left', null, this.clock.now());
             this.log.info('auth.group_bot_removed', { chatId, prevStatus: existing.status });
           }
           return 'left';
@@ -345,7 +318,6 @@ export class AuthService {
     return this.evaluateGroup(chatId, { trigger: `participants_${change.action}` });
   }
 
-  /** Invalidates active group freshness on disconnect/startup so stale presence is never trusted. */
   onDisconnect(): void {
     this.evalGeneration++;
     this.store.clearIcePresence();
@@ -354,7 +326,6 @@ export class AuthService {
     this.store.invalidateActiveGroups();
   }
 
-  /** Invalidates active groups synchronously and re-evaluates all tracked groups on reconnect. */
   async onReconnect(): Promise<void> {
     for (const s of this.transient.values()) s.added.clear();
     this.store.invalidateActiveGroups();
@@ -364,7 +335,6 @@ export class AuthService {
     }
   }
 
-  /** Leaves groups whose confirmation window elapsed after a fresh re-check confirms still unauthorized. */
   async processPendingLeaves(): Promise<string[]> {
     if (this.config.unauthorizedGroupAction !== 'leave') return [];
     const now = this.clock.now();
@@ -377,7 +347,7 @@ export class AuthService {
       try {
         await this.wa.leaveGroup(g.id);
         this.transient.delete(g.id);
-        this.store.setChatStatus(g.id, 'left', 'confirmed_unauthorized', null, this.clock.now());
+        this.store.setChatStatus(g.id, 'left', null, this.clock.now());
         this.log.info('auth.group_left', { chatId: g.id });
         left.push(g.id);
       } catch (err) {
@@ -444,7 +414,7 @@ export class AuthService {
     }
 
     if (access.status === 'authorized') {
-      this.store.setChatStatus(chatId, 'active', null, null, now);
+      this.store.setChatStatus(chatId, 'active', null, now);
       if (prev.status !== 'active' || opts.trigger) {
         this.log.info('auth.group_authorized', {
           chatId,
@@ -458,20 +428,20 @@ export class AuthService {
     }
 
     if (access.status === 'uncertain') {
-      this.store.setChatStatus(chatId, 'suspended', access.reason, null, now);
+      this.store.setChatStatus(chatId, 'suspended', null, now);
       this.log.warn('auth.group_suspended', { chatId, prevStatus: prev.status, reason: access.reason, participantCount, trigger });
       return 'suspended';
     }
 
     if (this.config.unauthorizedGroupAction === 'ignore') {
-      this.store.setChatStatus(chatId, 'unauthorized', 'no_authorizer', null, now);
+      this.store.setChatStatus(chatId, 'unauthorized', null, now);
       this.log.info('auth.group_unauthorized_ignored', { chatId, prevStatus: prev.status, participantCount });
       return 'unauthorized';
     }
 
     const leaveAfter =
       prev.status === 'pending_leave' && prev.leaveAfter !== null ? prev.leaveAfter : now + this.config.leaveConfirmDelayMs;
-    this.store.setChatStatus(chatId, 'pending_leave', 'no_authorizer', leaveAfter, now);
+    this.store.setChatStatus(chatId, 'pending_leave', leaveAfter, now);
     if (prev.status !== 'pending_leave' || opts.trigger) {
       this.log.info('auth.group_pending_leave', { chatId, prevStatus: prev.status, participantCount, leaveAfter, trigger });
     }

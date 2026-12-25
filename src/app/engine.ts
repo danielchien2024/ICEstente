@@ -1,13 +1,27 @@
-import { transaction } from '../memory/database.ts';
-import { MemoryWorker } from './memory-worker.ts';
-import type { BudgetDenyReason, BudgetLedger } from '../budget/ledger.ts';
-import { GEMINI_MODEL } from '../budget/pricing.ts';
+import { callPaid, GEMINI_MODEL, type BudgetDenyReason, type BudgetLedger, type PaidWork } from '../budget.ts';
 import type { Config } from '../config.ts';
-import { callPaid } from './paid-call.ts';
-import { classifyInteraction, normalizeFeedbackEmoji, resolveResponseLang } from '../domain/interaction.ts';
-import { detectFileGenerationIntent, FILE_GEN_MAX_OUTPUT_TOKENS } from '../domain/file-gen.ts';
+import {
+  detectFileGenerationIntent,
+  FILE_GEN_MAX_OUTPUT_TOKENS,
+  finalizeGeneratedFileReply,
+  type BuiltGeneratedFile,
+} from '../domain/file-gen.ts';
 import { refIds } from '../domain/identity.ts';
+import {
+  audioUnavailableReply,
+  budgetExceededReply,
+  classifyInteraction,
+  errorReply,
+  introReply,
+  mediaTooLargeReply,
+  mediaUnavailableReply,
+  normalizeFeedbackEmoji,
+  resolveResponseLang,
+  truncatedNotice,
+  unsupportedMediaReply,
+} from '../domain/interaction.ts';
 import { inferMediaLang, isMediaAttachmentKind, mediaExtractSummary } from '../domain/media.ts';
+import type { ScheduleTarget } from '../domain/personal.ts';
 import { detectLang, estimateTokens, fold, truncate } from '../domain/text.ts';
 import type {
   DetectedLang,
@@ -20,28 +34,15 @@ import type {
   ParticipantRole,
   StoredMessage,
   TargetRef,
-  TranscriptStatus,
 } from '../domain/types.ts';
-import { mergeFullMedia, retrieveContext } from '../memory/retrieval.ts';
-import { extractTerms } from '../memory/search.ts';
+import { transaction } from '../memory/database.ts';
+import { extractTerms, findFocusedDocuments, mergeFullMedia, retrieveContext } from '../memory/retrieval.ts';
 import { isPersonalMemoryScope, type ChatStatus, type RequestStatus, type Store } from '../memory/store.ts';
-import {
-  audioUnavailableReply,
-  budgetExceededReply,
-  errorReply,
-  introReply,
-  mediaTooLargeReply,
-  mediaUnavailableReply,
-  truncatedNotice,
-  unsupportedMediaReply,
-} from '../ops/replies.ts';
-import { AuthService, type ParticipantChange } from './auth-service.ts';
-import { finalizeGeneratedFileReply, type BuiltGeneratedFile } from './file-generator.ts';
-import { initialMediaMeta, MediaExtractor } from './media-extractor.ts';
-import { type Clock, type LlmPort, type Logger, type RespondOutput, type WhatsAppPort } from './ports.ts';
-import { ScheduleService } from './schedules-service.ts';
-import { TaskService } from './tasks-service.ts';
-import { Transcriber } from './transcriber.ts';
+import { AuthService, type AccessScope, type ParticipantChange } from './auth-service.ts';
+import { initialMediaMeta, MediaService } from './media-service.ts';
+import { MemoryWorker } from './memory-worker.ts';
+import { PersonalService } from './personal-service.ts';
+import type { Clock, LlmPort, Logger, RespondOutput, WhatsAppPort } from './ports.ts';
 
 type MessageOutcome =
   | { status: 'ignored'; reason: string }
@@ -82,7 +83,7 @@ type MemoryAction =
   | { mode: 'seen'; ownOnly: boolean };
 
 function isUnsupportedMedia(m: StoredMessage, triggerId: number): boolean {
-  if (m.kind === 'text' || m.kind === 'audio' || m.mediaExtract) return false;
+  if (m.kind === 'text' || m.kind === 'audio' || m.mediaText) return false;
   const unsupported = m.kind === 'video' || m.kind === 'other' || m.mediaStatus === 'skipped';
   if (!unsupported) return false;
   const isOwnTrigger = m.id === triggerId && !m.isForwarded;
@@ -90,10 +91,9 @@ function isUnsupportedMedia(m: StoredMessage, triggerId: number): boolean {
 }
 
 function inferMessageLang(m: StoredMessage): DetectedLang {
-  if (m.transcriptLang === 'pt' || m.transcriptLang === 'zh') return m.transcriptLang;
   if (m.lang === 'pt' || m.lang === 'zh') return m.lang;
   if (m.kind === 'image' || m.kind === 'document' || m.kind === 'video') {
-    return inferMediaLang(m.mediaExtract, m.mediaName);
+    return inferMediaLang(m.mediaText, m.mediaName);
   }
   return 'und';
 }
@@ -120,16 +120,14 @@ interface RequestInput {
 
 /**
  * Core application engine (100% offline-testable via WhatsAppPort & LlmPort).
- * Coordinates presence authorization, silent tracking, audio transcription,
- * DM forward batching, per-chat serialization, selective retrieval, budgeting, and replies.
+ * Coordinates presence authorization, silent tracking, unified audio/media processing,
+ * personal tasks/schedules, DM forward batching, per-chat serialization, retrieval, budgeting, and replies.
  */
 export class ICEstenteEngine {
-  readonly memory: MemoryWorker;
   readonly auth: AuthService;
-  readonly transcriber: Transcriber;
-  readonly media: MediaExtractor;
-  readonly tasks: TaskService;
-  readonly schedules: ScheduleService;
+  readonly memory: MemoryWorker;
+  readonly media: MediaService;
+  readonly personal: PersonalService;
   private readonly store: Store;
   private readonly wa: WhatsAppPort;
   private readonly llm: LlmPort;
@@ -162,23 +160,16 @@ export class ICEstenteEngine {
     this.auth = new AuthService(deps);
     const paused = () => this.stopping || !this.auth.isConnected();
     this.memory = new MemoryWorker({ ...deps, auth: this.auth, paused });
-    this.transcriber = new Transcriber({
+    this.media = new MediaService({
       ...deps,
       isPaused: paused,
-      onCompleted: (msg) => {
+      onAudioCompleted: (msg) => {
         const scope = this.store.getChat(msg.chatId)?.memoryScope;
         if (scope && !(msg.isForwarded && isPersonalMemoryScope(scope))) this.memory.wake(scope);
       },
       isChatActive: (chatId) => this.auth.isChatAuthorized(chatId),
     });
-    this.media = new MediaExtractor(deps);
-    this.tasks = new TaskService({
-      ...deps,
-      auth: this.auth,
-      isStopping: () => this.stopping,
-      enqueueChatTask: (chatId, fn) => this.enqueueChatTask(chatId, fn),
-    });
-    this.schedules = new ScheduleService({
+    this.personal = new PersonalService({
       ...deps,
       auth: this.auth,
       isStopping: () => this.stopping,
@@ -187,16 +178,21 @@ export class ICEstenteEngine {
     });
   }
 
-  /** Startup recovery (single instance): reconciles all orphaned reservations, transcripts, media, requests, and active groups. */
+  /** Startup recovery (single instance): reconciles orphaned reservations, audio/media jobs, pending requests, and active groups. */
   recover(): RecoveryReport {
     const now = this.clock.now();
     this.auth.onDisconnect();
     const staleReservationsSettled = this.budget.reconcileStale(now);
-    const staleTranscriptsRequeued = this.store.recoverStaleTranscripts(this.config.audio.mode === 'eager' ? 'pending' : 'none');
-    const staleMediaRequeued = this.store.recoverStaleMedia();
+    const recoveredMedia = this.store.recoverStaleMedia(this.config.audio.mode === 'eager' ? 'pending' : 'none');
     const staleRequestsExpired = this.store.expirePendingRequests(now, 'interrupted_on_restart');
-    this.log.info('engine.recovered', { staleReservationsSettled, staleTranscriptsRequeued, staleMediaRequeued, staleRequestsExpired });
-    return { staleReservationsSettled, staleTranscriptsRequeued, staleMediaRequeued, staleRequestsExpired };
+    const report: RecoveryReport = {
+      staleReservationsSettled,
+      staleTranscriptsRequeued: recoveredMedia.audio,
+      staleMediaRequeued: recoveredMedia.media,
+      staleRequestsExpired,
+    };
+    this.log.info('engine.recovered', { ...report });
+    return report;
   }
 
   /** Rejects 1:1, group, and video calls when possible; silently ignores otherwise. */
@@ -293,8 +289,7 @@ export class ICEstenteEngine {
   async onReconnect(): Promise<void> {
     await this.auth.onReconnect();
     this.memory.wake();
-    await this.tasks.processDailyReminders();
-    await this.schedules.processDueAndCompact();
+    await this.personal.runMaintenance();
   }
 
   /** Stops accepting new messages and passive transcriptions while letting in-flight work finish. */
@@ -305,15 +300,14 @@ export class ICEstenteEngine {
   /** Periodic engine maintenance (unauthorized group leaves, task reminders, and scheduled messages). */
   async runMaintenance(): Promise<void> {
     await this.auth.processPendingLeaves();
-    await this.tasks.processDailyReminders();
-    await this.schedules.processDueAndCompact();
+    await this.personal.runMaintenance();
   }
 
   async drainTranscriptions(): Promise<number> {
-    return this.transcriber.drainQueue();
+    return this.media.drainAudioQueue();
   }
 
-  /** Flushes pending DM forward batches and waits for queued requests and active transcriptions to settle. */
+  /** Flushes pending DM forward batches and waits for queued requests and active media/memory work to settle. */
   async flushBatches(): Promise<MessageOutcome[]> {
     const outcomes: MessageOutcome[] = [];
     const results = await Promise.allSettled([...this.pendingBatches.keys()].map((chatId) => this.flushChatBatch(chatId)));
@@ -323,7 +317,6 @@ export class ICEstenteEngine {
     while (this.chatChains.size > 0) {
       await Promise.allSettled([...this.chatChains.values()]);
     }
-    await this.transcriber.waitForInFlight();
     await this.media.waitForInFlight();
     await this.memory.idle();
     return outcomes;
@@ -344,14 +337,11 @@ export class ICEstenteEngine {
       if (!check.authorized) return { status: 'ignored', reason: 'unauthorized_dm' };
       senderId = check.identity.personId;
       this.store.ensureChat(msg.chatId, 'direct', msg.chatName ?? msg.senderName ?? null, now);
-      this.store.setChatStatus(msg.chatId, 'active', null, null, now);
-      const flushBatch = () => {
+      this.store.setChatStatus(msg.chatId, 'active', null, now);
+      const personalOutcome = await this.personal.tryHandleDirectMessage(msg, senderId, now, () => {
         if (this.pendingBatches.has(msg.chatId)) void this.flushChatBatch(msg.chatId);
-      };
-      const taskOutcome = await this.tasks.tryHandleDirectMessage(msg, senderId, now, flushBatch);
-      if (taskOutcome) return taskOutcome;
-      const scheduleOutcome = await this.schedules.tryHandleDirectMessage(msg, senderId, now, flushBatch);
-      if (scheduleOutcome) return scheduleOutcome;
+      });
+      if (personalOutcome) return personalOutcome;
     } else {
       const status = await this.auth.checkGroupForMessage(msg.chatId, msg.chatName, msg.offline ? undefined : msg.timestamp);
       if (status !== 'active') return { status: 'ignored', reason: `group_${status}` };
@@ -362,10 +352,7 @@ export class ICEstenteEngine {
 
     const interaction = msg.offline
       ? ({ type: 'none' } as const)
-      : classifyInteraction(msg, {
-          bot: this.wa.getBotIdentity(),
-          chatType: msg.chatType,
-        });
+      : classifyInteraction(msg, { bot: this.wa.getBotIdentity(), chatType: msg.chatType });
 
     // Suppress redundant lone @mentions in DM while a forward batch or request is already processing.
     const isDmLoneMention =
@@ -383,37 +370,31 @@ export class ICEstenteEngine {
 
     const text = msg.text?.trim() ? msg.text : null;
     const lang = detectLang(text);
-    const transcriptStatus = this.initialTranscriptStatus(msg);
-    const mediaMeta = initialMediaMeta(msg, transcriptStatus);
-    const inserted = this.store.insertMessage(
-      {
-        chatId: msg.chatId,
-        waId: msg.messageId,
-        senderId,
-        senderName: msg.senderName ?? null,
-        timestamp: msg.timestamp,
-        kind: msg.kind,
-        text,
-        lang,
-        quotedWaId: msg.quoted?.messageId ?? null,
-        quotedText: msg.quoted?.text ?? null,
-        isBot: false,
-        isForwarded: msg.isForwarded,
-        audioSeconds: msg.audio?.seconds ?? null,
-        mediaRef: mediaMeta.mediaRef,
-        mediaMime: mediaMeta.mediaMime,
-        mediaName: mediaMeta.mediaName,
-        mediaBytes: mediaMeta.mediaBytes,
-        mediaStatus: mediaMeta.mediaStatus,
-        transcriptStatus,
-      },
-      now,
-    );
+    const mediaMeta = initialMediaMeta(msg, this.config.audio);
+    const inserted = this.store.insertMessage({
+      chatId: msg.chatId,
+      waId: msg.messageId,
+      senderId,
+      senderName: msg.senderName ?? null,
+      timestamp: msg.timestamp,
+      kind: msg.kind,
+      text,
+      lang,
+      isBot: false,
+      isForwarded: msg.isForwarded,
+      audioSeconds: msg.audio?.seconds ?? null,
+      mediaRef: mediaMeta.mediaRef,
+      mediaMime: mediaMeta.mediaMime,
+      mediaName: mediaMeta.mediaName,
+      mediaBytes: mediaMeta.mediaBytes,
+      mediaStatus: mediaMeta.mediaStatus,
+    });
 
     if (!inserted.inserted) return { status: 'duplicate', messageId: inserted.id };
     if (!msg.isForwarded && lang !== 'und' && interaction.type !== 'help' && !(interaction.type === 'request' && interaction.instruction === '')) {
       this.store.bumpLang(senderId, msg.senderName ?? null, lang, now);
     }
+
     if (interaction.type === 'none') {
       if (
         msg.chatType === 'group' &&
@@ -443,7 +424,6 @@ export class ICEstenteEngine {
 
     const instruction = truncate(interaction.instruction, MAX_INSTRUCTION_CHARS);
 
-    // Temporal batching applies strictly to forwarded bursts in authorized DMs.
     if (msg.chatType === 'direct' && this.config.forwardBatchWindowMs > 0) {
       if (msg.isForwarded) return this.enqueueForwardBatch(msg, senderId, inserted.id, now, this.config.forwardBatchWindowMs);
       if (this.pendingBatches.has(msg.chatId)) void this.flushChatBatch(msg.chatId);
@@ -455,7 +435,6 @@ export class ICEstenteEngine {
         triggerMessageId: inserted.id,
         requesterId: senderId,
         intent: interaction.intent,
-        instruction,
         targetKind: interaction.target.kind,
       },
       now,
@@ -547,7 +526,6 @@ export class ICEstenteEngine {
         triggerMessageId: triggerId,
         requesterId: batch.senderId,
         intent,
-        instruction: '',
         targetKind: batch.messageIds.length > 1 ? 'batch' : 'self',
       },
       now,
@@ -567,12 +545,6 @@ export class ICEstenteEngine {
     });
   }
 
-  private initialTranscriptStatus(msg: InboundMessage): TranscriptStatus {
-    if (msg.kind !== 'audio' || !msg.audio) return 'none';
-    if (this.config.audio.mode === 'off' || msg.audio.seconds > this.config.audio.maxSeconds) return 'skipped';
-    return this.config.audio.mode === 'eager' ? 'pending' : 'none';
-  }
-
   private async executeRequest(input: RequestInput): Promise<MessageOutcome> {
     try {
       return await this.runRequest(input);
@@ -588,7 +560,7 @@ export class ICEstenteEngine {
 
   private async runRequest(input: RequestInput): Promise<MessageOutcome> {
     const { requestId, triggerId, msg, senderId, intent, instruction, targetRef, batchTargetIds } = input;
-    const work = { admitted: false, costMicros: 0 };
+    const work: PaidWork = { admitted: false, costMicros: 0 };
     const finish = (
       status: Extract<RequestStatus, 'denied' | 'failed'>,
       reason: string,
@@ -599,22 +571,26 @@ export class ICEstenteEngine {
     };
 
     if (!(await this.auth.isChatAuthorized(msg.chatId))) return finish('denied', this.unauthorizedReason());
-
     const triggerMessage = this.store.getMessage(triggerId);
     if (!triggerMessage) return finish('failed', 'trigger_missing');
 
+    // 1. Resolve principal scope & initial targets.
     const personalScope = msg.chatType === 'direct' ? this.auth.personalDirectScope(msg.chatId, senderId) : null;
-    const privateIce = Boolean(personalScope && personalScope === this.auth.iceMemoryScope);
-    const privateAdmin = Boolean(personalScope && personalScope === this.auth.adminMemoryScope);
-    const privatePersonal = privateIce || privateAdmin;
+    const accessScope: AccessScope =
+      personalScope && personalScope === this.auth.iceMemoryScope
+        ? 'ice'
+        : personalScope && personalScope === this.auth.adminMemoryScope
+          ? 'admin'
+          : 'local';
+    const privatePersonal = accessScope !== 'local';
     const memoryScope = personalScope ?? (msg.chatType === 'group' ? msg.chatId : undefined);
     const checkMemory = Boolean(memoryScope && (!privatePersonal || !msg.isForwarded));
-    const dmLang: Lang = privateIce ? 'zh' : this.config.dmLang;
+    const dmLang: Lang = accessScope === 'ice' ? 'zh' : this.config.dmLang;
+
     const isBatch = !!batchTargetIds?.length;
     const single = isBatch ? null : this.resolveTarget(msg.chatId, triggerMessage, senderId, targetRef);
-    let targets = (isBatch ? batchTargetIds.map(id => this.store.getMessage(id)) : [single])
+    let targets = (isBatch ? batchTargetIds.map((id) => this.store.getMessage(id)) : [single])
       .filter((m): m is StoredMessage => !!m && m.chatId === msg.chatId);
-    // A spoken or attached-media reply has both a quoted message and a new request payload.
     if (
       !isBatch &&
       targetRef.kind === 'quoted' &&
@@ -624,85 +600,51 @@ export class ICEstenteEngine {
       targets.push(triggerMessage);
     }
 
-    // Ensure target audio(s) are transcribed once (reusing stored transcripts & SHA-256 cache).
-    let skippedAudioCount = 0;
-    let failedAudioCount = 0;
-    const baseLangInput = { intent, instruction, chatType: msg.chatType, dmLang };
-
-    for (let i = 0; i < targets.length; i++) {
-      const item = targets[i]!;
-      if (item.kind !== 'audio' || item.transcriptStatus === 'done') continue;
-
-      if (item.transcriptStatus === 'skipped') {
-        skippedAudioCount++;
-        continue;
-      }
-
-      const tr = await this.transcriber.ensureTranscribed(item.id, work);
-      if (tr.status === 'unauthorized') return finish('denied', this.unauthorizedReason(), { targetMessageId: item.id });
-      targets[i] = tr.message ?? item;
-      if (tr.status === 'done') continue;
-      if (tr.status === 'deferred_budget' && tr.budgetReason) {
-        const responseLang = resolveResponseLang({ ...baseLangInput, requesterProfile: this.store.getProfile(senderId), targetLang: null });
-        await this.maybeSendBudgetNotice(msg.chatId, responseLang, tr.budgetReason, msg.messageId);
-        return finish('denied', tr.budgetReason, { targetMessageId: targets[i]!.id, responseLang });
-      } else {
-        failedAudioCount++;
-      }
+    // 2. Transcribe targeted audios once (reusing stored transcripts & SHA-256 cache).
+    const audioPrep = await this.prepareTargetAudios(targets, work);
+    targets = audioPrep.targets;
+    if (audioPrep.unauthorized) return finish('denied', this.unauthorizedReason(), { targetMessageId: audioPrep.targetId });
+    if (audioPrep.budgetDenied) {
+      const responseLang = resolveResponseLang({ intent, instruction, chatType: msg.chatType, dmLang, requesterProfile: this.store.getProfile(senderId), targetLang: null });
+      await this.maybeSendBudgetNotice(msg.chatId, responseLang, audioPrep.budgetDenied, msg.messageId);
+      return finish('denied', audioPrep.budgetDenied, { targetMessageId: audioPrep.targetId, responseLang });
     }
 
-    // Own non-forwarded voice acts as the effective user instruction; forwarded audio stays strictly a content target.
     const transcribedTrigger = targets.find((m) => m.id === triggerId) ?? (triggerMessage.kind === 'audio' ? triggerMessage : null);
-    const triggerAudioSkipped = triggerMessage.kind === 'audio' && transcribedTrigger?.transcriptStatus === 'skipped';
-    const triggerAudioFailed = triggerMessage.kind === 'audio' && !transcribedTrigger?.transcript;
-    const voice =
-      !msg.isForwarded && triggerMessage.kind === 'audio'
-        ? (transcribedTrigger?.transcript?.trim() || null)
-        : null;
-    const effectiveInstruction = instruction || voice || '';
+    const triggerAudioSkipped = triggerMessage.kind === 'audio' && transcribedTrigger?.mediaStatus === 'skipped';
+    const triggerAudioFailed = triggerMessage.kind === 'audio' && !transcribedTrigger?.mediaText;
+    const voice = !msg.isForwarded && triggerMessage.kind === 'audio' ? (transcribedTrigger?.mediaText?.trim() || null) : null;
+    const queryText = instruction || voice || '';
     const effectiveIntent: Intent = voice && !instruction && intent === 'explain' ? 'ask' : intent;
-    if (voice) {
-      targets = targets.filter((t) => t.id !== triggerId);
-    }
-    const langInput = { intent: effectiveIntent, instruction: effectiveInstruction, chatType: msg.chatType, dmLang };
+    if (voice) targets = targets.filter((t) => t.id !== triggerId);
 
-    // Extract directly targeted images/documents on demand via gemini-4-neon (1 at a time, SHA-256 cached).
+    // 3. Extract directly targeted images/documents on demand (`gemini-4-neon`, concurrency 1).
     const directMedia = await this.media.extractTargets(targets, work, () => this.auth.isChatAuthorized(msg.chatId));
     targets = directMedia.targets;
     const extractedIds = [...directMedia.extractedIds];
-    if (directMedia.unauthorized) {
-      return finish('denied', this.unauthorizedReason(), { targetMessageId: targets[0]?.id ?? null });
-    }
+    if (directMedia.unauthorized) return finish('denied', this.unauthorizedReason(), { targetMessageId: targets[0]?.id ?? null });
     if (directMedia.budgetDenied) {
-      const responseLang = resolveResponseLang({ ...langInput, requesterProfile: this.store.getProfile(senderId), targetLang: null });
+      const responseLang = resolveResponseLang({ intent: effectiveIntent, instruction: queryText, chatType: msg.chatType, dmLang, requesterProfile: this.store.getProfile(senderId), targetLang: null });
       await this.maybeSendBudgetNotice(msg.chatId, responseLang, directMedia.budgetDenied, msg.messageId);
       return finish('denied', directMedia.budgetDenied, { targetMessageId: targets[0]?.id ?? null, responseLang });
     }
 
-    const queryText = effectiveInstruction;
+    // 4. Resolve readable cross-chat groups, prior follow-up reply, and response language.
     const localOnly = !msg.quoted && msg.isForwarded;
-    const personalChatIds = privateAdmin && !localOnly ? this.auth.adminDirectChatIds(msg.chatId) : [msg.chatId];
-    const eligible = !localOnly
-      ? privateIce
-        ? await this.auth.iceGroups()
-        : privateAdmin
-          ? await this.auth.adminGroups()
-          : []
-      : [];
+    const personalChatIds = accessScope === 'admin' && !localOnly ? this.auth.adminDirectChatIds(msg.chatId) : [msg.chatId];
+    const eligible = !localOnly ? await this.auth.accessibleGroups(accessScope) : [];
     const question = fold(queryText);
     const named = eligible.filter(({ name }) => name &&
       new RegExp(String.raw`(?<!\p{ID_Continue})${RegExp.escape(fold(name))}(?!\p{ID_Continue})`, 'u').test(question));
-    const groups = new Map((named.length === 1 ? named : eligible).map(g => [g.id, g.name ?? 'grupo sem nome']));
-    const accessScope = privateIce ? 'ice' : privateAdmin ? 'admin' : 'local';
+    const groups = new Map((named.length === 1 ? named : eligible).map((g) => [g.id, g.name ?? 'grupo sem nome']));
     const readable = this.auth.evidence(msg.chatId, accessScope, groups);
 
-    targets = targets.filter(readable).map(m => this.auth.contextMessage(m));
-    const targetUnavailable = (targetRef.kind === 'quoted' || targetRef.kind === 'previous') && !targets.some(m => m.id === single?.id);
+    targets = targets.filter(readable).map((m) => this.auth.contextMessage(m));
+    const targetUnavailable = (targetRef.kind === 'quoted' || targetRef.kind === 'previous') && !targets.some((m) => m.id === single?.id);
     const safeFallback = targetUnavailable && !single ? this.quotedFallback(msg, effectiveIntent) : null;
 
-    // A recent reply gives an implicit follow-up its original conversation.
     const implicit = !msg.quoted && ((effectiveIntent === 'ask' && !targets.length) ||
-      (effectiveIntent === 'explain' && !effectiveInstruction && targetRef.kind === 'previous'));
+      (effectiveIntent === 'explain' && !queryText && targetRef.kind === 'previous'));
     const priorWindowLimit = effectiveIntent === 'ask' ? 2 : 1;
     const priorReply = implicit
       ? (personalChatIds.length > 1
@@ -711,100 +653,43 @@ export class ICEstenteEngine {
               .sort((a, b) => a.timestamp - b.timestamp || a.id - b.id)
               .slice(-priorWindowLimit)
           : this.store.recentBefore(msg.chatId, triggerId, priorWindowLimit)
-        ).findLast(m => m.isBot && triggerMessage.timestamp - m.timestamp <= FOLLOW_UP_WINDOW_MS && readable(m))
-      : targets.find(m => m.isBot);
+        ).findLast((m) => m.isBot && triggerMessage.timestamp - m.timestamp <= FOLLOW_UP_WINDOW_MS && readable(m))
+      : targets.find((m) => m.isBot);
 
     const primaryTarget = targets[0] ?? null;
     const targetLang = primaryTarget
       ? (targets.map(inferMessageLang).find((l) => l === 'pt' || l === 'zh') ?? inferMessageLang(primaryTarget))
       : detectLang(safeFallback);
     const requesterProfile = this.store.getProfile(senderId);
-    const responseLang = resolveResponseLang({ ...langInput, instruction: queryText, requesterProfile, targetLang });
+    const responseLang = resolveResponseLang({ intent: effectiveIntent, instruction: queryText, chatType: msg.chatType, dmLang, requesterProfile, targetLang });
 
     const reply = {
       requestId, chatId: msg.chatId, replyToWaId: msg.messageId, responseLang,
       targetMessageId: primaryTarget?.id ?? null,
     };
 
-    // Short-circuit oversized or unsupported media without calling Gemini (0 tokens, no memory activation).
-    if (
-      directMedia.tooLargeMaxMb !== null &&
-      targets.length > 0 &&
-      targets.every((t) => isMediaAttachmentKind(t.kind) && t.mediaStatus === 'skipped')
-    ) {
-      return this.finishWithReply({
-        ...reply,
-        text: mediaTooLargeReply(responseLang, directMedia.tooLargeMaxMb),
-        reason: 'media_too_large',
-        sources: targets.map((t) => t.id),
-        costMicros: work.costMicros,
-      });
-    }
+    // 5. Short-circuit deterministic media/audio failures without spending respond tokens.
+    const shortCircuit = await this.checkMediaShortCircuit({
+      reply, triggerId, targets, queryText,
+      tooLargeMaxMb: directMedia.tooLargeMaxMb,
+      failedMediaCount: directMedia.failedCount,
+      skippedAudioCount: audioPrep.skippedCount,
+      failedAudioCount: audioPrep.failedCount,
+      triggerAudioSkipped,
+      triggerAudioFailed,
+      costMicros: work.costMicros,
+      finish,
+    });
+    if (shortCircuit) return shortCircuit;
 
-    if (targets.length > 0 && targets.every((t) => isUnsupportedMedia(t, triggerId))) {
-      return this.finishWithReply({
-        ...reply,
-        text: unsupportedMediaReply(responseLang),
-        reason: 'unsupported_media',
-        sources: targets.map((t) => t.id),
-        costMicros: work.costMicros,
-      });
-    }
-
-    if (
-      targets.length > 0 &&
-      directMedia.failedCount > 0 &&
-      targets.every((t) => isMediaAttachmentKind(t.kind) && !t.mediaExtract)
-    ) {
-      const sent = await this.sendAndStoreReply(
-        msg.chatId,
-        mediaUnavailableReply(responseLang, targets.some((t) => t.kind === 'document')),
-        msg.messageId,
-      );
-      if (sent.status === 'unauthorized') return finish('denied', this.unauthorizedReason(), { targetMessageId: primaryTarget?.id ?? null, responseLang });
-      return finish('failed', 'media_extract_failed', {
-        targetMessageId: primaryTarget?.id ?? null,
-        responseLang,
-        responseMessageId: sent.status === 'sent' ? sent.id : null,
-      });
-    }
-
-    // Skip generation for unavailable audio.
-    if (triggerAudioSkipped || (targets.length > 0 && skippedAudioCount === targets.length)) {
-      const skipReason = this.config.audio.mode === 'off' ? 'disabled' : 'too_long';
-      return this.finishWithReply({
-        ...reply,
-        text: audioUnavailableReply(responseLang, skipReason),
-        reason: `audio_${skipReason}`,
-        sources: targets.length ? targets.map((t) => t.id) : [triggerId],
-        costMicros: work.costMicros,
-      });
-    }
-
-    if (
-      failedAudioCount > 0 &&
-      (triggerAudioFailed || (effectiveInstruction === '' && targets.length > 0 && targets.every((t) => t.kind === 'audio' && !t.transcript)))
-    ) {
-      const sent = await this.sendAndStoreReply(msg.chatId, audioUnavailableReply(responseLang, 'unavailable'), msg.messageId);
-      if (sent.status === 'unauthorized') return finish('denied', this.unauthorizedReason(), { targetMessageId: primaryTarget?.id ?? null, responseLang });
-      return finish('failed', 'audio_transcribe_failed', {
-        targetMessageId: primaryTarget?.id ?? null,
-        responseLang,
-        responseMessageId: sent.status === 'sent' ? sent.id : null,
-      });
-    }
-
-    const model = GEMINI_MODEL;
+    // 6. Retrieve context, optionally open contextual media (<= 3), and detect focused documents.
     const notes = memoryScope ? this.store.memory(memoryScope)?.notes ?? [] : [];
-    const terms = extractTerms(queryText);
-
     const ctx = retrieveContext(this.store, this.config.retrieval, {
-      triggerMessage, intent: effectiveIntent, targets, priorReply, notes, terms, readable,
+      triggerMessage, intent: effectiveIntent, targets, priorReply, notes, terms: extractTerms(queryText), readable,
       personalChatIds,
-      ice: privatePersonal && this.config.iceId ? { id: this.config.iceId, groups, named: named.map(g => g.id) } : undefined,
+      ice: privatePersonal && this.config.iceId ? { id: this.config.iceId, groups, named: named.map((g) => g.id) } : undefined,
     });
 
-    // Contextual media selection & extraction for unquoted questions (max 3 files, strictly ICE / Admin∩ICE isolated).
     let contextualExtractedDocs = false;
     if (!msg.quoted && !msg.isForwarded && queryText !== '' && !targets.some((t) => isMediaAttachmentKind(t.kind))) {
       const contextual = await this.media.selectAndExtractContextual({
@@ -822,12 +707,7 @@ export class ICEstenteEngine {
           const cm = this.auth.contextMessage(m);
           return cm.senderName || (cm.isBot ? this.config.botName : cm.senderId);
         },
-        authorizedForIds: (ids) =>
-          privateIce
-            ? this.auth.canUseIceSources(msg.chatId, groups, ids)
-            : privateAdmin
-              ? this.auth.canUseAdminSources(msg.chatId, groups, ids)
-              : this.auth.isChatAuthorized(msg.chatId),
+        authorizedForIds: (ids) => this.auth.canUseSources(msg.chatId, accessScope, groups, ids),
         work,
       });
       if (contextual.status === 'unauthorized') {
@@ -844,158 +724,65 @@ export class ICEstenteEngine {
       }
     }
 
-    const priorReq = priorReply ? this.store.requestByResponseMessage(priorReply.id) : null;
-    const isReadableDoc = (m: StoredMessage | null | undefined): m is StoredMessage =>
-      Boolean(m && m.kind === 'document' && m.mediaStatus !== 'skipped' && readable(m));
-    const latestBefore = personalChatIds
-      .map((id) => this.store.recentBefore(id, triggerId, 1)[0])
-      .filter((m): m is StoredMessage => Boolean(m))
-      .sort((a, b) => b.timestamp - a.timestamp || b.id - a.id)[0];
-    const directReplyToBot = Boolean(priorReply && targets.some((m) => m.isBot && m.id === priorReply.id));
-    const adjacentPriorReply = Boolean(priorReply && latestBefore?.id === priorReply.id);
-    const focusedById = new Map<number, StoredMessage>();
-    const addFocused = (m: StoredMessage | null | undefined) => {
-      if (isReadableDoc(m) && !focusedById.has(m.id)) focusedById.set(m.id, m);
-    };
-    if (priorReq?.targetMessageId && (directReplyToBot || adjacentPriorReply)) {
-      addFocused(this.store.getMessage(priorReq.targetMessageId));
-    }
-    if (!msg.quoted && targetRef.kind === 'none' && targets.length === 0 && latestBefore && !latestBefore.isBot) {
-      addFocused(latestBefore);
-    }
-    if (priorReq && (directReplyToBot || (adjacentPriorReply && priorReply?.kind === 'document'))) {
-      for (const doc of priorReq.sources
-        .map((id) => this.store.getMessage(id))
-        .filter((m): m is StoredMessage => isReadableDoc(m) && !m.isBot && Boolean(m.mediaExtract))
-        .sort((a, b) => b.timestamp - a.timestamp || b.id - a.id)) {
-        addFocused(doc);
-      }
-    }
-    const focusedDocs = [...focusedById.values()];
-    const hasDocument =
-      (priorReply?.kind === 'document' && (directReplyToBot || adjacentPriorReply)) ||
-      targets.some((m) => m.kind === 'document') ||
-      contextualExtractedDocs ||
-      ctx.messages.some((m) => m.kind === 'document' && ctx.fullMediaIds.has(m.id)) ||
-      focusedDocs.length > 0;
-
+    const { focusedDocs, hasDocument } = findFocusedDocuments(this.store, {
+      triggerId, hasQuote: Boolean(msg.quoted), targetRef, targets, priorReply, personalChatIds,
+      contextualExtractedDocs, contextMessages: ctx.messages, fullMediaIds: ctx.fullMediaIds, readable,
+    });
     const fileIntent =
       !msg.isForwarded && queryText !== ''
         ? detectFileGenerationIntent(queryText, { hasDocument })
         : { active: false, requestedCsv: false };
-
     if (fileIntent.active) {
-      const fullFocused = focusedDocs.filter((d) => !d.isBot && Boolean(d.mediaExtract));
+      const fullFocused = focusedDocs.filter((d) => !d.isBot && Boolean(d.mediaText));
       if (fullFocused.length > 0) mergeFullMedia(ctx, fullFocused, groups, fullFocused.map((d) => d.id));
     }
 
-    const evidenceAuthorized = privateIce
-      ? () => this.auth.canUseIceSources(msg.chatId, groups, ctx.sourceIds)
-      : privateAdmin
-        ? () => this.auth.canUseAdminSources(msg.chatId, groups, ctx.sourceIds)
-        : () => this.auth.isChatAuthorized(msg.chatId);
+    // 7. Project context (keeping audio integral, summarizing non-promoted human attachments) and invoke Gemini.
+    const evidenceAuthorized = () => this.auth.canUseSources(msg.chatId, accessScope, groups, ctx.sourceIds);
     const context = ctx.messages.map((m) => {
       const projected = this.auth.contextMessage(m);
-      if (!projected.isBot && projected.mediaExtract && !ctx.fullMediaIds.has(projected.id)) {
-        return { ...projected, mediaExtract: mediaExtractSummary(projected.mediaExtract) };
+      if (!projected.isBot && isMediaAttachmentKind(projected.kind) && projected.mediaText && !ctx.fullMediaIds.has(projected.id)) {
+        return { ...projected, mediaText: mediaExtractSummary(projected.mediaText) };
       }
       return projected;
     });
-    const requesterName = (privateIce || (msg.chatType === 'group' && this.auth.isIce({ jid: senderId }))) ? 'ICE' :
-      msg.senderName ??
-      requesterProfile?.displayName ??
-      context.findLast((m) =>
-        !m.isBot &&
-        (m.senderId === senderId || (privateAdmin && this.auth.isAdmin({ jid: m.senderId }))) &&
-        m.senderName,
-      )?.senderName ??
-      null;
+    const requesterName =
+      accessScope === 'ice' || (msg.chatType === 'group' && this.auth.isIce({ jid: senderId }))
+        ? 'ICE'
+        : msg.senderName ??
+          requesterProfile?.displayName ??
+          context.findLast((m) =>
+            !m.isBot &&
+            (m.senderId === senderId || (accessScope === 'admin' && this.auth.isAdmin({ jid: m.senderId }))) &&
+            m.senderName,
+          )?.senderName ??
+          null;
 
-    const openTasks =
-      privatePersonal && !msg.isForwarded && memoryScope ? this.tasks.promptLines(memoryScope) : [];
-    const scheduleTargets =
+    const openTasks = privatePersonal && !msg.isForwarded && memoryScope ? this.personal.promptTaskLines(memoryScope) : [];
+    const scheduleTargets: ScheduleTarget[] | undefined =
       privatePersonal && !msg.isForwarded && (msg.kind === 'text' || msg.kind === 'audio') && memoryScope
         ? [
-            { chatId: msg.chatId, type: 'direct' as const, name: requesterName ?? (privateIce ? 'ICE' : 'DM') },
+            { chatId: msg.chatId, type: 'direct', name: requesterName ?? (accessScope === 'ice' ? 'ICE' : 'DM') },
             ...eligible.map((g) => ({ chatId: g.id, type: 'group' as const, name: g.name ?? 'grupo sem nome' })),
           ]
         : undefined;
 
-    // Generate response through centralized auth + budget boundary with bounded retries and truncation recovery.
-    const estimatedInput =
-      PROMPT_OVERHEAD_TOKENS +
-      ctx.estimatedTokens +
-      estimateTokens(effectiveInstruction) +
-      estimateTokens(safeFallback) +
-      (openTasks.length ? estimateTokens(openTasks.join('\n')) : 0) +
-      (scheduleTargets ? estimateTokens(scheduleTargets.map((t) => t.name).join(' ')) + scheduleTargets.length * 10 : 0);
-    let respondMaxOutput = fileIntent.active ? FILE_GEN_MAX_OUTPUT_TOKENS : 2048;
-
     const startedAt = this.clock.now();
-    let finalOut: RespondOutput | null = null;
-    for (let attempt = 1; attempt <= LLM_MAX_ATTEMPTS; attempt++) {
-      const step = await callPaid(this.budget, this.clock, evidenceAuthorized, work,
-        {
-          task: 'respond',
-          model,
-          passive: false,
-          estimate: { inputTokens: estimatedInput, outputTokens: respondMaxOutput },
-          ref: `req:${requestId}#${attempt}`,
-        },
-        () =>
-          this.llm.respond({
-            chatId: msg.chatId,
-            chatType: msg.chatType,
-            chatName: privateIce ? 'ICE' : msg.chatName ?? this.store.getChat(msg.chatId)?.name ?? null,
-            intent: effectiveIntent,
-            instruction: effectiveInstruction,
-            responseLang,
-            requesterName,
-            targets,
-            quotedFallbackText: safeFallback,
-            targetUnavailable,
-            context, memory: ctx.memory, groupNames: ctx.groupNames,
-            ...(openTasks.length ? { tasks: openTasks } : {}),
-            ...(scheduleTargets ? { scheduleTargets, currentTimeMs: this.clock.now() } : {}),
-            checkMemory,
-            ...(fileIntent.active ? { allowFile: true } : {}),
-            model,
-            maxOutputTokens: respondMaxOutput,
-          }),
-      );
-
-      if (!step.ok) {
-        const meta = { targetMessageId: primaryTarget?.id ?? null, responseLang, sources: ctx.sourceIds, model };
-        if (step.kind === 'unauthorized') return finish('denied', this.unauthorizedReason(), meta);
-        if (step.kind === 'config_error') return finish('failed', step.reason, meta);
-        if (step.kind === 'budget_denied') {
-          await this.maybeSendBudgetNotice(msg.chatId, responseLang, step.reason, msg.messageId);
-          return finish('denied', step.reason, meta);
-        }
-
-        this.log.warn('request.llm_error', { requestId, attempt, retryable: step.retryable, possiblyBilled: step.possiblyBilled, error: step.error });
-        if (!step.retryable || attempt === LLM_MAX_ATTEMPTS) {
-          await this.sendAndStoreReply(msg.chatId, errorReply(responseLang), msg.messageId);
-          return finish('failed', step.error, meta);
-        }
-        if (step.error.includes('MAX_TOKENS')) respondMaxOutput *= 2;
-        continue;
-      }
-
-      if (step.output.truncated) {
-        this.log.warn('request.response_truncated', { requestId, chatId: msg.chatId, attempt, maxOutputTokens: respondMaxOutput });
-        if (!fileIntent.active && attempt < LLM_MAX_ATTEMPTS) {
-          respondMaxOutput *= 2;
-          continue;
-        }
-      }
-      finalOut = step.output;
-      break;
+    const gen = await this.generateReply({
+      requestId, msg, intent: effectiveIntent, instruction: queryText, responseLang, requesterName,
+      targets, safeFallback, targetUnavailable, context, ctx, openTasks, scheduleTargets,
+      checkMemory, allowFile: fileIntent.active, evidenceAuthorized, work,
+    });
+    if (!gen.ok) {
+      const meta = { targetMessageId: primaryTarget?.id ?? null, responseLang, sources: ctx.sourceIds, model: GEMINI_MODEL };
+      if (gen.kind === 'budget_denied') await this.maybeSendBudgetNotice(msg.chatId, responseLang, gen.reason, msg.messageId);
+      if (gen.kind === 'llm_failed') await this.sendAndStoreReply(msg.chatId, errorReply(responseLang), msg.messageId);
+      return finish(gen.status, gen.reason, meta);
     }
 
-    if (!finalOut) return finish('failed', 'exhausted_attempts', { targetMessageId: primaryTarget?.id ?? null, responseLang });
-
-    const resolved: ReturnType<typeof finalizeGeneratedFileReply> = fileIntent.active
+    // 8. Finalize optional file/schedule outputs, send reply, and commit memory/request atomically.
+    const finalOut = gen.output;
+    const resolved = fileIntent.active
       ? finalizeGeneratedFileReply(finalOut, { lang: responseLang, requestedCsv: fileIntent.requestedCsv })
       : {
           text: finalOut.truncated ? `${finalOut.text}${truncatedNotice(responseLang)}` : finalOut.text,
@@ -1005,9 +792,10 @@ export class ICEstenteEngine {
     if (resolved.warning) {
       this.log.warn(resolved.warning.event, { requestId, chatId: msg.chatId, detail: resolved.warning.detail });
     }
-    let registeredSchedule: { owner: string; id: number; targetChatId: string; text: string; sendAt: number; createdAt: number } | null = null;
+
+    let registeredSchedule = null;
     if (scheduleTargets && finalOut.scheduledMessage && !finalOut.truncated && memoryScope) {
-      const reg = await this.schedules.tryRegisterFromModel({
+      const reg = await this.personal.tryRegisterScheduleFromModel({
         owner: memoryScope,
         chatId: msg.chatId,
         spec: finalOut.scheduledMessage,
@@ -1044,15 +832,15 @@ export class ICEstenteEngine {
         document: resolved.document,
         reason: resolved.reason,
         sources: ctx.sourceIds,
-        model,
+        model: GEMINI_MODEL,
         costMicros: work.costMicros,
       });
     } catch (err) {
-      if (registeredSchedule) this.schedules.rollback(registeredSchedule);
+      if (registeredSchedule) this.personal.rollbackSchedule(registeredSchedule);
       throw err;
     }
     if (outcome.status !== 'replied' && registeredSchedule) {
-      this.schedules.rollback(registeredSchedule);
+      this.personal.rollbackSchedule(registeredSchedule);
     }
     if (outcome.status === 'replied') {
       this.log.info('request.replied', {
@@ -1079,6 +867,201 @@ export class ICEstenteEngine {
       });
     }
     return outcome;
+  }
+
+  private async prepareTargetAudios(targets: readonly StoredMessage[], work: PaidWork): Promise<{
+    targets: StoredMessage[];
+    skippedCount: number;
+    failedCount: number;
+    unauthorized?: boolean;
+    budgetDenied?: BudgetDenyReason;
+    targetId?: number;
+  }> {
+    const updated = [...targets];
+    let skippedCount = 0;
+    let failedCount = 0;
+    for (let i = 0; i < updated.length; i++) {
+      const item = updated[i]!;
+      if (item.kind !== 'audio' || item.mediaStatus === 'done') continue;
+      if (item.mediaStatus === 'skipped') {
+        skippedCount++;
+        continue;
+      }
+      const tr = await this.media.ensureTranscribed(item.id, work);
+      if (tr.status === 'unauthorized') return { targets: updated, skippedCount, failedCount, unauthorized: true, targetId: item.id };
+      updated[i] = tr.message ?? item;
+      if (tr.status === 'done') continue;
+      if (tr.status === 'deferred_budget' && tr.budgetReason) {
+        return { targets: updated, skippedCount, failedCount, budgetDenied: tr.budgetReason, targetId: updated[i]!.id };
+      }
+      failedCount++;
+    }
+    return { targets: updated, skippedCount, failedCount };
+  }
+
+  private async checkMediaShortCircuit(input: {
+    reply: { requestId: number; chatId: string; replyToWaId: string; responseLang: Lang; targetMessageId: number | null };
+    triggerId: number;
+    targets: readonly StoredMessage[];
+    queryText: string;
+    tooLargeMaxMb: number | null;
+    failedMediaCount: number;
+    skippedAudioCount: number;
+    failedAudioCount: number;
+    triggerAudioSkipped: boolean;
+    triggerAudioFailed: boolean;
+    costMicros: number;
+    finish: (status: 'denied' | 'failed', reason: string, extra?: { targetMessageId?: number | null; responseLang?: Lang; responseMessageId?: number | null }) => MessageOutcome;
+  }): Promise<MessageOutcome | null> {
+    const { reply, triggerId, targets, queryText, costMicros, finish } = input;
+    const { chatId, replyToWaId, responseLang, targetMessageId } = reply;
+
+    if (
+      input.tooLargeMaxMb !== null &&
+      targets.length > 0 &&
+      targets.every((t) => isMediaAttachmentKind(t.kind) && t.mediaStatus === 'skipped')
+    ) {
+      return this.finishWithReply({
+        ...reply,
+        text: mediaTooLargeReply(responseLang, input.tooLargeMaxMb),
+        reason: 'media_too_large',
+        sources: targets.map((t) => t.id),
+        costMicros,
+      });
+    }
+
+    if (targets.length > 0 && targets.every((t) => isUnsupportedMedia(t, triggerId))) {
+      return this.finishWithReply({
+        ...reply,
+        text: unsupportedMediaReply(responseLang),
+        reason: 'unsupported_media',
+        sources: targets.map((t) => t.id),
+        costMicros,
+      });
+    }
+
+    if (targets.length > 0 && input.failedMediaCount > 0 && targets.every((t) => isMediaAttachmentKind(t.kind) && !t.mediaText)) {
+      const sent = await this.sendAndStoreReply(chatId, mediaUnavailableReply(responseLang, targets.some((t) => t.kind === 'document')), replyToWaId);
+      if (sent.status === 'unauthorized') return finish('denied', this.unauthorizedReason(), { targetMessageId, responseLang });
+      return finish('failed', 'media_extract_failed', { targetMessageId, responseLang, responseMessageId: sent.status === 'sent' ? sent.id : null });
+    }
+
+    if (input.triggerAudioSkipped || (targets.length > 0 && input.skippedAudioCount === targets.length)) {
+      const skipReason = this.config.audio.mode === 'off' ? 'disabled' : 'too_long';
+      return this.finishWithReply({
+        ...reply,
+        text: audioUnavailableReply(responseLang, skipReason),
+        reason: `audio_${skipReason}`,
+        sources: targets.length ? targets.map((t) => t.id) : [triggerId],
+        costMicros,
+      });
+    }
+
+    if (
+      input.failedAudioCount > 0 &&
+      (input.triggerAudioFailed || (queryText === '' && targets.length > 0 && targets.every((t) => t.kind === 'audio' && !t.mediaText)))
+    ) {
+      const sent = await this.sendAndStoreReply(chatId, audioUnavailableReply(responseLang, 'unavailable'), replyToWaId);
+      if (sent.status === 'unauthorized') return finish('denied', this.unauthorizedReason(), { targetMessageId, responseLang });
+      return finish('failed', 'audio_transcribe_failed', { targetMessageId, responseLang, responseMessageId: sent.status === 'sent' ? sent.id : null });
+    }
+
+    return null;
+  }
+
+  private async generateReply(input: {
+    requestId: number;
+    msg: InboundMessage;
+    intent: Intent;
+    instruction: string;
+    responseLang: Lang;
+    requesterName: string | null;
+    targets: readonly StoredMessage[];
+    safeFallback: string | null;
+    targetUnavailable: boolean;
+    context: readonly StoredMessage[];
+    ctx: { memory: string[]; groupNames: Record<string, string>; estimatedTokens: number };
+    openTasks: readonly string[];
+    scheduleTargets?: readonly ScheduleTarget[];
+    checkMemory: boolean;
+    allowFile: boolean;
+    evidenceAuthorized: () => Promise<boolean>;
+    work: PaidWork;
+  }): Promise<
+    | { ok: true; output: RespondOutput }
+    | { ok: false; kind: 'unauthorized' | 'config_error' | 'llm_failed'; status: 'denied' | 'failed'; reason: string }
+    | { ok: false; kind: 'budget_denied'; status: 'denied'; reason: BudgetDenyReason }
+  > {
+    const { msg, ctx, openTasks, scheduleTargets, allowFile } = input;
+    const estimatedInput =
+      PROMPT_OVERHEAD_TOKENS +
+      ctx.estimatedTokens +
+      estimateTokens(input.instruction) +
+      estimateTokens(input.safeFallback) +
+      (openTasks.length ? estimateTokens(openTasks.join('\n')) : 0) +
+      (scheduleTargets ? estimateTokens(scheduleTargets.map((t) => t.name).join(' ')) + scheduleTargets.length * 10 : 0);
+    let maxOutputTokens = allowFile ? FILE_GEN_MAX_OUTPUT_TOKENS : 2048;
+
+    for (let attempt = 1; attempt <= LLM_MAX_ATTEMPTS; attempt++) {
+      const step = await callPaid(
+        this.budget,
+        this.clock,
+        input.evidenceAuthorized,
+        input.work,
+        {
+          task: 'respond',
+          model: GEMINI_MODEL,
+          passive: false,
+          estimate: { inputTokens: estimatedInput, outputTokens: maxOutputTokens },
+          ref: `req:${input.requestId}#${attempt}`,
+        },
+        () =>
+          this.llm.respond({
+            chatId: msg.chatId,
+            chatType: msg.chatType,
+            chatName: this.auth.isIce({ jid: msg.chatId }) && msg.chatType === 'direct' ? 'ICE' : msg.chatName ?? this.store.getChat(msg.chatId)?.name ?? null,
+            intent: input.intent,
+            instruction: input.instruction,
+            responseLang: input.responseLang,
+            requesterName: input.requesterName,
+            targets: input.targets,
+            quotedFallbackText: input.safeFallback,
+            targetUnavailable: input.targetUnavailable,
+            context: input.context,
+            memory: ctx.memory,
+            groupNames: ctx.groupNames,
+            ...(openTasks.length ? { tasks: openTasks } : {}),
+            ...(scheduleTargets ? { scheduleTargets, currentTimeMs: this.clock.now() } : {}),
+            checkMemory: input.checkMemory,
+            ...(allowFile ? { allowFile: true } : {}),
+            model: GEMINI_MODEL,
+            maxOutputTokens,
+          }),
+      );
+
+      if (!step.ok) {
+        if (step.kind === 'unauthorized') return { ok: false, kind: 'unauthorized', status: 'denied', reason: this.unauthorizedReason() };
+        if (step.kind === 'config_error') return { ok: false, kind: 'config_error', status: 'failed', reason: step.reason };
+        if (step.kind === 'budget_denied') return { ok: false, kind: 'budget_denied', status: 'denied', reason: step.reason };
+
+        this.log.warn('request.llm_error', { requestId: input.requestId, attempt, retryable: step.retryable, possiblyBilled: step.possiblyBilled, error: step.error });
+        if (!step.retryable || attempt === LLM_MAX_ATTEMPTS) {
+          return { ok: false, kind: 'llm_failed', status: 'failed', reason: step.error };
+        }
+        if (step.error.includes('MAX_TOKENS')) maxOutputTokens *= 2;
+        continue;
+      }
+
+      if (step.output.truncated) {
+        this.log.warn('request.response_truncated', { requestId: input.requestId, chatId: msg.chatId, attempt, maxOutputTokens });
+        if (!allowFile && attempt < LLM_MAX_ATTEMPTS) {
+          maxOutputTokens *= 2;
+          continue;
+        }
+      }
+      return { ok: true, output: step.output };
+    }
+    return { ok: false, kind: 'llm_failed', status: 'failed', reason: 'exhausted_attempts' };
   }
 
   private unauthorizedReason(): string {
@@ -1163,7 +1146,7 @@ export class ICEstenteEngine {
     authorized = () => this.auth.isChatAuthorized(chatId),
     document?: BuiltGeneratedFile,
   ): Promise<{ status: 'sent'; id: number | null; waId: string } | { status: 'unauthorized' } | { status: 'send_failed'; error: string }> {
-    if (!await authorized()) return { status: 'unauthorized' };
+    if (!(await authorized())) return { status: 'unauthorized' };
     let sent: { waId: string; suppressed?: boolean };
     try {
       sent = document
@@ -1187,35 +1170,29 @@ export class ICEstenteEngine {
 
     const botId = [...this.wa.getBotIdentity().ids][0] ?? 'bot';
     const now = this.clock.now();
-    const stored = this.store.insertMessage(
-      {
-        chatId,
-        waId: sent.waId,
-        senderId: botId,
-        senderName: this.config.botName,
-        timestamp: now,
-        kind: document ? 'document' : 'text',
-        text: text || null,
-        lang: detectLang(text),
-        quotedWaId: replyToWaId ?? null,
-        quotedText: null,
-        isBot: true,
-        isForwarded: false,
-        audioSeconds: null,
-        mediaRef: null,
-        ...(document
-          ? {
-              mediaMime: document.mimeType,
-              mediaName: document.fileName,
-              mediaBytes: document.bytes.byteLength,
-              mediaStatus: 'done' as const,
-              mediaExtract: document.summary,
-            }
-          : {}),
-        transcriptStatus: 'none',
-      },
-      now,
-    );
+    const stored = this.store.insertMessage({
+      chatId,
+      waId: sent.waId,
+      senderId: botId,
+      senderName: this.config.botName,
+      timestamp: now,
+      kind: document ? 'document' : 'text',
+      text: text || null,
+      lang: detectLang(text),
+      isBot: true,
+      isForwarded: false,
+      audioSeconds: null,
+      mediaRef: null,
+      ...(document
+        ? {
+            mediaMime: document.mimeType,
+            mediaName: document.fileName,
+            mediaBytes: document.bytes.byteLength,
+            mediaStatus: 'done' as const,
+            mediaText: document.summary,
+          }
+        : { mediaStatus: 'none' as const }),
+    });
     return { status: 'sent', id: stored.id, waId: sent.waId };
   }
 

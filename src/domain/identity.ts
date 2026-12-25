@@ -1,8 +1,8 @@
 import type { PersonRef } from './types.ts';
 
 /**
- * WhatsApp identifier helpers.
- * - Phone JID: `5511999999999@s.whatsapp.net` (legacy `@c.us`), optional device suffix `:12`.
+ * Pure WhatsApp identifier normalization and presence-based group access rules.
+ * - Phone JID: `5511999999999@s.whatsapp.net` (or `@c.us`), optional device suffix `:12`.
  * - LID: `123456789012345@lid` (privacy identifier; may hide the phone number).
  * - Group: `<id>@g.us`.
  */
@@ -55,4 +55,40 @@ export function refIds(ref: PersonRef): { phone: string | null; lid: string | nu
   const phone = (ref.phone ? normalizePhone(ref.phone) : null) ?? phoneFromJid(jid);
   const lid = ref.lid ? normalizeJid(ref.lid) : isLidJid(jid) ? jid : null;
   return { phone, lid, jid };
+}
+
+export interface ResolvedPerson {
+  /** Normalized JID as seen in the group (phone JID or LID). */
+  jid: string;
+  /** Phone digits, or null when the identity could not be resolved. */
+  phone: string | null;
+}
+
+type GroupAccess =
+  | { status: 'authorized'; authorizers: string[] }
+  | { status: 'unauthorized' }
+  | { status: 'uncertain'; reason: 'metadata_unavailable' | 'no_participants' | 'unresolved_identities' };
+
+/** `authorizers` holds exact phone digits (as recognized by WhatsApp) and/or LID JIDs. */
+export function isAuthorizer(person: ResolvedPerson, authorizers: ReadonlySet<string>): boolean {
+  return (person.phone !== null && authorizers.has(person.phone)) || authorizers.has(person.jid);
+}
+
+/**
+ * Presence-based group access (fail-closed):
+ * - Authorized iff at least one confirmed authorizer is present.
+ * - Uncertainty (missing metadata or unresolved identities without a confirmed authorizer) suspends without leaving.
+ */
+export function evaluateGroupAccess(
+  participants: readonly ResolvedPerson[] | null,
+  authorizers: ReadonlySet<string>,
+): GroupAccess {
+  if (participants === null) return { status: 'uncertain', reason: 'metadata_unavailable' };
+  if (participants.length === 0) return { status: 'uncertain', reason: 'no_participants' };
+  const found = participants.filter((p) => isAuthorizer(p, authorizers)).map((p) => p.phone ?? p.jid);
+  if (found.length > 0) return { status: 'authorized', authorizers: found };
+  if (participants.some((p) => p.phone === null && !authorizers.has(p.jid))) {
+    return { status: 'uncertain', reason: 'unresolved_identities' };
+  }
+  return { status: 'unauthorized' };
 }

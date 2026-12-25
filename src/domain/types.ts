@@ -4,8 +4,7 @@ export type Lang = 'pt' | 'zh';
 export type DetectedLang = Lang | 'und';
 export type ChatType = 'group' | 'direct';
 export type MessageKind = 'text' | 'audio' | 'image' | 'video' | 'document' | 'sticker' | 'other';
-export type TranscriptStatus = 'none' | 'pending' | 'processing' | 'done' | 'failed' | 'skipped';
-export type MediaStatus = 'none' | 'processing' | 'done' | 'failed' | 'skipped';
+export type MediaStatus = 'none' | 'pending' | 'processing' | 'done' | 'failed' | 'skipped';
 export type FeedbackEmoji = '👍' | '👎';
 export type ParticipantRole = 'admin' | 'ice' | 'member';
 
@@ -94,9 +93,8 @@ export interface StoredMessage {
   timestamp: number;
   kind: MessageKind;
   text: string | null;
+  /** Language of text/caption, or detected spoken language once an audio message is transcribed. */
   lang: DetectedLang;
-  quotedWaId: string | null;
-  quotedText: string | null;
   isBot: boolean;
   isForwarded: boolean;
   audioSeconds: number | null;
@@ -105,11 +103,9 @@ export interface StoredMessage {
   mediaName: string | null;
   mediaBytes: number | null;
   mediaStatus: MediaStatus;
-  mediaExtract: string | null;
-  transcript: string | null;
-  transcriptLang: DetectedLang | null;
-  transcriptStatus: TranscriptStatus;
-  transcriptAttempts: number;
+  /** Materialized text: full transcript for audio, summary+full extract for human image/document, or compact summary for bot-generated document. */
+  mediaText: string | null;
+  mediaAttempts: number;
 }
 
 /** What the user wants. Default implicit intent is contextual explanation. */

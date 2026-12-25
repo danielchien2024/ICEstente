@@ -1,10 +1,57 @@
 import { DatabaseSync } from 'node:sqlite';
-import { createLocalClock } from '../domain/local-clock.ts';
-import { transaction } from '../memory/database.ts';
-import { costMicros, priceFor, PRICING, usdToMicros, type PriceTable, type TokenUsage } from './pricing.ts';
+import { LlmError, type Clock } from './app/ports.ts';
+import { createLocalClock } from './domain/local-clock.ts';
+import { transaction } from './memory/database.ts';
+
+/** Model pricing in USD per 1M tokens. Unknown models are rejected (fail closed). */
+
+export const GEMINI_MODEL = 'gemini-4-hydrogen';
+export const GEMINI_MEDIA_MODEL = 'gemini-4-neon';
+
+interface ModelPrice {
+  inputPerMTok: number;
+  outputPerMTok: number;
+}
+
+export type PriceTable = Readonly<Record<string, ModelPrice>>;
+
+// Text, audio, selection, responses, and memory use hydrogen; image/document extraction uses neon.
+export const PRICING: PriceTable = {
+  [GEMINI_MODEL]: { inputPerMTok: 1.5, outputPerMTok: 7.5 },
+  [GEMINI_MEDIA_MODEL]: { inputPerMTok: 3.0, outputPerMTok: 15.0 },
+};
+
+export interface TokenUsage {
+  estimated?: boolean;
+  inputTokens: number;
+  audioInputTokens?: number;
+  outputTokens: number;
+  /** Subset of `outputTokens` spent on internal reasoning (observability only; already included in `outputTokens`). */
+  thoughtsTokens?: number;
+}
+
+export class UnknownModelPriceError extends Error {
+  constructor(model: string) {
+    super(`No price configured for model "${model || '(empty)'}"`);
+    this.name = 'UnknownModelPriceError';
+  }
+}
+
+export function priceFor(table: PriceTable, model: string): ModelPrice {
+  const p = table[model];
+  if (!p || !Object.hasOwn(table, model)) throw new UnknownModelPriceError(model);
+  return p;
+}
+
+/** Cost in micro-dollars (integer), rounded up. */
+export function costMicros(price: ModelPrice, usage: TokenUsage): number {
+  // USD per million tokens equals micro-dollars per token, including audio and reasoning.
+  return Math.ceil(usage.inputTokens * price.inputPerMTok + usage.outputTokens * price.outputPerMTok);
+}
+
+export const usdToMicros = (usd: number): number => Math.round(usd * 1_000_000);
 
 const billingClock = createLocalClock('America/Los_Angeles');
-
 const DEFAULT_MONTHLY_BUDGET_USD = 100;
 
 export type BudgetDenyReason = 'monthly_limit';
@@ -30,7 +77,7 @@ export interface ReserveInput {
   passive: boolean;
   /**
    * True when continuing an already-admitted direct request (e.g. respond after
-   * on-demand transcription, or a bounded retry). Continuation steps are allowed
+   * on-demand media/audio, or a bounded retry). Continuation steps are allowed
    * to complete so in-flight work is never interrupted mid-way, while still
    * recording spend accurately so new tasks stop once the cap is reached.
    */
@@ -188,5 +235,49 @@ export class BudgetLedger {
       )
       .run(now);
     return Number(r.changes);
+  }
+}
+
+export interface PaidWork {
+  admitted: boolean;
+  costMicros: number;
+}
+
+export async function callPaid<T extends { usage: TokenUsage }>(
+  budget: BudgetLedger,
+  clock: Clock,
+  authorized: () => Promise<boolean>,
+  work: PaidWork,
+  reserveInput: Omit<ReserveInput, 'now' | 'continuation'>,
+  invoke: () => Promise<T>,
+): Promise<
+  | { ok: true; output: T; costMicros: number }
+  | { ok: false; kind: 'unauthorized' }
+  | { ok: false; kind: 'budget_denied'; reason: BudgetDenyReason }
+  | { ok: false; kind: 'config_error'; reason: string }
+  | { ok: false; kind: 'llm_error'; error: string; retryable: boolean; possiblyBilled: boolean }
+> {
+  if (!(await authorized())) return { ok: false, kind: 'unauthorized' };
+
+  let reservation;
+  try {
+    reservation = budget.reserve({ ...reserveInput, now: clock.now(), continuation: work.admitted });
+  } catch (err) {
+    return { ok: false, kind: 'config_error', reason: err instanceof Error ? err.message : 'pricing_error' };
+  }
+  if (!reservation.ok) return { ok: false, kind: 'budget_denied', reason: reservation.reason };
+
+  work.admitted = true;
+  try {
+    const output = await invoke();
+    const costMicros = budget.settle(reservation.id, reserveInput.model, output.usage, clock.now());
+    work.costMicros += costMicros;
+    return { ok: true, output, costMicros };
+  } catch (err) {
+    const retryable = err instanceof LlmError && err.retryable;
+    const possiblyBilled = !(err instanceof LlmError) || err.possiblyBilled;
+    if (possiblyBilled) work.costMicros += budget.settleUnknown(reservation.id, clock.now());
+    else budget.release(reservation.id, clock.now());
+    return { ok: false, kind: 'llm_error', error: err instanceof Error ? err.message : 'llm_error', retryable, possiblyBilled };
   }
 }

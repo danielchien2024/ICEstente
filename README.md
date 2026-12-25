@@ -4,16 +4,16 @@ O **ICEstente** interpreta conversas em português brasileiro e chinês simplifi
 
 ## Como usar
 
-Em um grupo autorizado, o assistente envia automaticamente uma apresentação curta em português apenas ao ser adicionado. Para interagir, mencione o assistente ou responda a uma mensagem dele. Uma menção isolada explica ou traduz a mensagem citada ou a fala anterior relevante. Figurinhas são ignoradas.
+Em um grupo autorizado, o assistente envia automaticamente uma apresentação curta em português ao ser adicionado. Para interagir, mencione o assistente ou responda a uma mensagem dele. Uma menção isolada explica ou traduz a mensagem citada ou a fala anterior relevante. Figurinhas são ignoradas.
 
 | Pedido | Exemplo no grupo |
 | --- | --- |
 | Explicar ou traduzir no contexto | `@ICEstente` (sozinho ou respondendo a uma mensagem/áudio/mídia) |
 | Pedir tradução, tirar dúvida ou continuar | `@ICEstente traduza para chinês`, `@ICEstente qual foi o prazo confirmado?` ou responder a uma mensagem do assistente |
 | Gerar planilha / documento | `@ICEstente gera uma planilha com os custos dos embarques` (`.xlsx`, `.csv` sob pedido ou `.docx`) |
-| Ver orientações de uso | `@ICEstente help` (sem custo de IA) |
+| Ver orientações de uso do grupo | `@ICEstente help` ou `@ICEstente /help` (sem custo de IA) |
 
-No privado, os autorizadores podem escrever, falar ou encaminhar mensagens sem menção. Um texto encaminhado sozinho pede tradução direta; uma sequência de encaminhamentos próximos recebe uma explicação conjunta. No DM de ICE, interações e avisos sem idioma definido por texto próprio usam chinês simplificado como padrão; nos demais autorizadores vale `DM_DEFAULT_LANG`.
+No privado, os autorizadores podem escrever, falar ou encaminhar mensagens sem menção (não há comando `help` no privado). Um texto encaminhado sozinho pede tradução direta; uma sequência de encaminhamentos próximos recebe uma explicação conjunta. No DM de ICE, interações e avisos sem idioma definido por texto próprio usam chinês simplificado como padrão; nos demais autorizadores vale `DM_DEFAULT_LANG`.
 
 **Consultas entre grupos, tarefas e agendamentos no privado:**
 - **ICE** (`ICE_ID`) consulta todos os grupos autorizados em que está presente (ex.: “帮我看看 Deborah 说什么”).
@@ -63,6 +63,6 @@ Os logs JSON omitem o conteúdo por padrão. Para inspeção local autorizada, `
 | `budget.db` | Histórico financeiro e reservas. Necessário para preservar o saldo ao reinstalar ou trocar de diretório |
 | `wa-session.db` | Credenciais e chaves do WhatsApp para reutilizar o pareamento |
 
-Faça cópias consistentes com o processo encerrado, incluindo arquivos auxiliares do SQLite que ainda existam. Proteja também o `.env`. A inicialização não importa saldos de outros arquivos.
+Faça cópias consistentes com o processo encerrado, incluindo arquivos auxiliares do SQLite que ainda existam. Proteja também o `.env`.
 
 Consulte a [arquitetura](ARCHITECTURE.md) e os [critérios permanentes de operação](ROADMAP.md). Projeto privado (`UNLICENSED`). Atribuição e licença do WispBot em [avisos de terceiros](THIRD_PARTY_NOTICES.md).

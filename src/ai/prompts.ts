@@ -269,14 +269,14 @@ function formatMessageLine(m: StoredMessage, clock: LocalClock, botName: string)
   }
   let body: string;
   if (m.kind === 'audio') {
-    if (m.transcript) body = `[transcrição do áudio]: ${m.transcript}`;
-    else if (m.transcriptStatus === 'skipped') body = '[áudio não transcrito: duração acima do limite ou desativado]';
+    if (m.mediaText) body = `[transcrição do áudio]: ${m.mediaText}`;
+    else if (m.mediaStatus === 'skipped') body = '[áudio não transcrito: duração acima do limite ou desativado]';
     else body = '[áudio indisponível/não transcrito]';
   } else if (m.kind === 'image' || m.kind === 'document') {
     const parts: string[] = [];
     if (m.text?.trim()) parts.push(`[legenda]: ${m.text.trim()}`);
-    if (m.mediaExtract) {
-      parts.push(`[${m.isBot ? 'resumo do arquivo gerado' : 'conteúdo extraído'}]: ${m.mediaExtract}`);
+    if (m.mediaText) {
+      parts.push(`[${m.isBot ? 'resumo do arquivo gerado' : 'conteúdo extraído'}]: ${m.mediaText}`);
     }
     else if (m.mediaStatus === 'none' && m.mediaRef) parts.push('[arquivo ainda não aberto]');
     else if (m.mediaStatus === 'skipped') parts.push('[arquivo não suportado ou acima do limite]');

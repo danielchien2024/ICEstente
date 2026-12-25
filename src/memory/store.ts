@@ -1,9 +1,7 @@
-import type { MemoryNote } from '../app/ports.ts';
 import type { SQLInputValue, StatementSync } from 'node:sqlite';
-import type { Db } from './database.ts';
-import { transaction } from './database.ts';
-import { toIndexText } from './search.ts';
+import type { MemoryNote } from '../app/ports.ts';
 import { phoneJid, refIds } from '../domain/identity.ts';
+import type { StoredSchedule, StoredTask } from '../domain/personal.ts';
 import type {
   ChatType,
   DetectedLang,
@@ -14,8 +12,9 @@ import type {
   ParticipantRole,
   PersonRef,
   StoredMessage,
-  TranscriptStatus,
 } from '../domain/types.ts';
+import { transaction, type Db } from './database.ts';
+import { toIndexText } from './retrieval.ts';
 
 export const ADMIN_MEMORY_SCOPE = 'admin';
 
@@ -30,7 +29,6 @@ export interface ChatRow {
   type: ChatType;
   name: string | null;
   status: ChatStatus;
-  statusReason: string | null;
   leaveAfter: number | null;
   evaluatedAt: number | null;
   memoryScope: string | null;
@@ -38,13 +36,13 @@ export interface ChatRow {
 
 type NewMessage = Omit<
   StoredMessage,
-  'id' | 'transcript' | 'transcriptLang' | 'transcriptAttempts' | 'mediaMime' | 'mediaName' | 'mediaBytes' | 'mediaStatus' | 'mediaExtract'
+  'id' | 'mediaMime' | 'mediaName' | 'mediaBytes' | 'mediaStatus' | 'mediaText' | 'mediaAttempts'
 > & {
   mediaMime?: string | null;
   mediaName?: string | null;
   mediaBytes?: number | null;
   mediaStatus?: MediaStatus;
-  mediaExtract?: string | null;
+  mediaText?: string | null;
 };
 
 export type RequestStatus = 'pending' | 'done' | 'denied' | 'failed' | 'expired';
@@ -72,8 +70,6 @@ function toMessage(r: Row): StoredMessage {
     kind: String(r['kind']) as MessageKind,
     text: s(r['text']),
     lang: String(r['lang']) as DetectedLang,
-    quotedWaId: s(r['quoted_wa_id']),
-    quotedText: s(r['quoted_text']),
     isBot: Number(r['is_bot']) === 1,
     isForwarded: Number(r['is_forwarded']) === 1,
     audioSeconds: n(r['audio_seconds']),
@@ -82,11 +78,8 @@ function toMessage(r: Row): StoredMessage {
     mediaName: s(r['media_name']),
     mediaBytes: n(r['media_bytes']),
     mediaStatus: (s(r['media_status']) ?? 'none') as MediaStatus,
-    mediaExtract: s(r['media_extract']),
-    transcript: s(r['transcript']),
-    transcriptLang: s(r['transcript_lang']) as DetectedLang | null,
-    transcriptStatus: String(r['transcript_status']) as TranscriptStatus,
-    transcriptAttempts: Number(r['transcript_attempts']),
+    mediaText: s(r['media_text']),
+    mediaAttempts: Number(r['media_attempts'] ?? 0),
   };
 }
 
@@ -96,10 +89,30 @@ function toChat(r: Row): ChatRow {
     type: String(r['type']) as ChatType,
     name: s(r['name']),
     status: String(r['status']) as ChatStatus,
-    statusReason: s(r['status_reason']),
     leaveAfter: n(r['leave_after']),
     evaluatedAt: n(r['evaluated_at']),
     memoryScope: s(r['memory_scope']),
+  };
+}
+
+function toTask(r: Row): StoredTask {
+  return {
+    owner: String(r['owner']),
+    id: Number(r['id']),
+    chatId: String(r['chat_id']),
+    text: String(r['text']),
+    createdAt: Number(r['created_at']),
+  };
+}
+
+function toSchedule(r: Row): StoredSchedule {
+  return {
+    owner: String(r['owner']),
+    id: Number(r['id']),
+    targetChatId: String(r['target_chat_id']),
+    text: String(r['text']),
+    sendAt: Number(r['send_at']),
+    createdAt: Number(r['created_at']),
   };
 }
 
@@ -118,7 +131,7 @@ interface StoredReaction {
   timestamp: number;
 }
 
-/** Repository over the SQLite database. All queries are scoped by chat (isolation). */
+/** Unified SQLite repository for conversations, memory, reactions, tasks, and scheduled messages. */
 export class Store {
   readonly db: Db;
   private readonly cache = new Map<string, StatementSync>();
@@ -149,66 +162,78 @@ export class Store {
     return { changes: Number(r.changes), lastInsertRowid: Number(r.lastInsertRowid) };
   }
 
+  // ---------------------------------------------------------------- presence & audience
   setIcePresence(chatId: string, principal: string | null, now: number): void {
     const since = principal ? now - (now % 1000) : null;
-    this.run(`UPDATE chats SET ice_member=?, ice_since=CASE WHEN ice_member IS ? THEN ice_since ELSE ? END
-      WHERE id=?`, principal, principal, since, chatId);
+    this.run(
+      `UPDATE chats SET ice_member = ?, ice_since = CASE WHEN ice_member IS ? THEN ice_since ELSE ? END
+       WHERE id = ?`,
+      principal, principal, since, chatId,
+    );
   }
 
   clearIcePresence(): void {
-    this.run('UPDATE chats SET ice_member=NULL, ice_since=NULL WHERE ice_member IS NOT NULL');
+    this.run('UPDATE chats SET ice_member = NULL, ice_since = NULL WHERE ice_member IS NOT NULL');
   }
 
   hasIcePresence(chatId: string, principal: string): boolean {
-    return !!this.get("SELECT 1 FROM chats WHERE id=? AND ice_member=? AND status='active' AND evaluated_at IS NOT NULL", chatId, principal);
+    return !!this.get("SELECT 1 FROM chats WHERE id = ? AND ice_member = ? AND status = 'active' AND evaluated_at IS NOT NULL", chatId, principal);
   }
 
   setAdminPresence(chatId: string, present: boolean): void {
-    this.run('UPDATE chats SET admin_present=? WHERE id=?', present ? 1 : null, chatId);
+    this.run('UPDATE chats SET admin_present = ? WHERE id = ?', present ? 1 : 0, chatId);
   }
 
   clearAdminPresence(): void {
-    this.run('UPDATE chats SET admin_present=NULL WHERE admin_present IS NOT NULL');
+    this.run('UPDATE chats SET admin_present = 0 WHERE admin_present <> 0');
   }
 
   hasAdminPresence(chatId: string): boolean {
-    return !!this.get("SELECT 1 FROM chats WHERE id=? AND admin_present=1 AND status='active' AND evaluated_at IS NOT NULL", chatId);
+    return !!this.get("SELECT 1 FROM chats WHERE id = ? AND admin_present = 1 AND status = 'active' AND evaluated_at IS NOT NULL", chatId);
   }
 
   wasVisible(id: number, principal: string): boolean {
-    return !!this.get('SELECT 1 FROM messages WHERE id=? AND ice_audience=?', id, principal);
+    return !!this.get('SELECT 1 FROM messages WHERE id = ? AND ice_audience = ?', id, principal);
   }
 
+  // ---------------------------------------------------------------- memories
   memory(scope: string): { notes: StoredNote[]; cursor: number; wanted: number; chatId: string } | null {
-    const row = this.get('SELECT * FROM memories WHERE scope=?', scope);
+    const row = this.get('SELECT * FROM memories WHERE scope = ?', scope);
     return row ? { notes: JSON.parse(String(row.notes)), cursor: Number(row.cursor), wanted: Number(row.wanted), chatId: String(row.chat_id) } : null;
   }
 
   /** Called in the transaction that completes the interaction or silent threshold. Ordinary traffic stays in messages. */
   activateMemory(scope: string, chatId: string, recent: number, sources: readonly number[], extraIds: readonly number[] = []): void {
-    const chat = this.get('SELECT memory_scope, memory_through FROM chats WHERE id=?', chatId);
+    const chat = this.get('SELECT memory_scope, memory_through FROM chats WHERE id = ?', chatId);
     const through = Number(chat?.memory_through ?? 0);
     const firstUse = !chat?.memory_scope && through === 0;
     const ownOnly = isPersonalMemoryScope(scope) ? 1 : 0;
     const include = firstUse ? sources : extraIds;
-    this.run(`INSERT OR IGNORE INTO memory_changes(scope,message_id)
-      SELECT ?, id FROM (
-        SELECT id FROM (
-          SELECT id FROM messages WHERE chat_id=? AND is_bot=0 AND (?=0 OR is_forwarded=0) AND id>?
-            AND (text IS NOT NULL OR transcript IS NOT NULL OR media_extract IS NOT NULL) ORDER BY id DESC LIMIT ?
-        )
-        UNION
-        SELECT id FROM messages WHERE chat_id=? AND is_bot=0 AND (?=0 OR is_forwarded=0)
-          AND id IN (SELECT value FROM json_each(?))
-          AND (text IS NOT NULL OR transcript IS NOT NULL OR media_extract IS NOT NULL)
-      ) ORDER BY id`,
-      scope, chatId, ownOnly, through, firstUse ? recent : -1, chatId, ownOnly, JSON.stringify(include));
-    this.run(`UPDATE chats SET memory_scope=?,memory_through=(SELECT COALESCE(MAX(id),0) FROM messages WHERE chat_id=?)
-      WHERE id=?`, scope, chatId, chatId);
-    this.run(`INSERT INTO memories(scope,chat_id,cursor,wanted)
-      VALUES(?,?,0,(SELECT COALESCE(MAX(seq),0) FROM memory_changes WHERE scope=?))
-      ON CONFLICT(scope) DO UPDATE SET wanted=MAX(memories.wanted,excluded.wanted), chat_id=excluded.chat_id`,
-      scope, chatId, scope);
+    this.run(
+      `INSERT OR IGNORE INTO memory_changes (scope, message_id)
+       SELECT ?, id FROM (
+         SELECT id FROM (
+           SELECT id FROM messages WHERE chat_id = ? AND is_bot = 0 AND (? = 0 OR is_forwarded = 0) AND id > ?
+             AND (text IS NOT NULL OR media_text IS NOT NULL) ORDER BY id DESC LIMIT ?
+         )
+         UNION
+         SELECT id FROM messages WHERE chat_id = ? AND is_bot = 0 AND (? = 0 OR is_forwarded = 0)
+           AND id IN (SELECT value FROM json_each(?))
+           AND (text IS NOT NULL OR media_text IS NOT NULL)
+       ) ORDER BY id`,
+      scope, chatId, ownOnly, through, firstUse ? recent : -1, chatId, ownOnly, JSON.stringify(include),
+    );
+    this.run(
+      `UPDATE chats SET memory_scope = ?, memory_through = (SELECT COALESCE(MAX(id), 0) FROM messages WHERE chat_id = ?)
+       WHERE id = ?`,
+      scope, chatId, chatId,
+    );
+    this.run(
+      `INSERT INTO memories (scope, chat_id, cursor, wanted)
+       VALUES (?, ?, 0, (SELECT COALESCE(MAX(seq), 0) FROM memory_changes WHERE scope = ?))
+       ON CONFLICT(scope) DO UPDATE SET wanted = MAX(memories.wanted, excluded.wanted), chat_id = excluded.chat_id`,
+      scope, chatId, scope,
+    );
   }
 
   /** Advances `memory_through` without enqueuing consolidation, stopping before any still-pending audio. */
@@ -221,7 +246,7 @@ export class Store {
          COALESCE(
            (SELECT MIN(id) - 1 FROM messages
             WHERE chat_id = ? AND is_bot = 0 AND (? = 0 OR is_forwarded = 0)
-              AND transcript_status IN ('pending', 'processing')),
+              AND kind = 'audio' AND media_status IN ('pending', 'processing')),
            (SELECT COALESCE(MAX(id), 0) FROM messages WHERE chat_id = ?)
          )
        )
@@ -243,20 +268,24 @@ export class Store {
   }
 
   pendingMemories(): string[] {
-    return this.all('SELECT scope FROM memories WHERE wanted>cursor ORDER BY wanted').map(row => String(row.scope));
+    return this.all('SELECT scope FROM memories WHERE wanted > cursor ORDER BY wanted').map((row) => String(row.scope));
   }
 
   memoryDelta(scope: string, cursor: number, wanted: number, limit: number): { seq: number; message: StoredMessage }[] {
-    return this.all(`SELECT m.*, d.seq FROM memory_changes d JOIN messages m ON m.id=d.message_id
-      WHERE d.scope=? AND d.seq>? AND d.seq<=? ORDER BY d.seq LIMIT ?`, scope, cursor, wanted, limit)
-      .map(row => ({ seq: Number(row.seq), message: toMessage(row) }));
+    return this.all(
+      `SELECT m.*, d.seq FROM memory_changes d JOIN messages m ON m.id = d.message_id
+       WHERE d.scope = ? AND d.seq > ? AND d.seq <= ? ORDER BY d.seq LIMIT ?`,
+      scope, cursor, wanted, limit,
+    ).map((row) => ({ seq: Number(row.seq), message: toMessage(row) }));
   }
 
   saveMemory(scope: string, cursor: number, next: number, notes: StoredNote[]): boolean {
     return transaction(this.db, () => {
-      const saved = this.run('UPDATE memories SET cursor=?,notes=? WHERE scope=? AND cursor=?',
-        next, JSON.stringify(notes), scope, cursor).changes === 1;
-      if (saved) this.run('DELETE FROM memory_changes WHERE scope=? AND seq<=?', scope, next);
+      const saved = this.run(
+        'UPDATE memories SET cursor = ?, notes = ? WHERE scope = ? AND cursor = ?',
+        next, JSON.stringify(notes), scope, cursor,
+      ).changes === 1;
+      if (saved) this.run('DELETE FROM memory_changes WHERE scope = ? AND seq <= ?', scope, next);
       return saved;
     });
   }
@@ -286,17 +315,17 @@ export class Store {
 
   ensureChat(id: string, type: ChatType, name: string | null, now: number): ChatRow {
     this.run(
-      `INSERT INTO chats (id, type, name, status, created_at, updated_at) VALUES (?, ?, ?, 'unknown', ?, ?)
+      `INSERT INTO chats (id, type, name, status, updated_at) VALUES (?, ?, ?, 'unknown', ?)
        ON CONFLICT (id) DO UPDATE SET name = COALESCE(excluded.name, chats.name), updated_at = excluded.updated_at`,
-      id, type, name, now, now,
+      id, type, name, now,
     );
     return this.getChat(id) as ChatRow;
   }
 
-  setChatStatus(id: string, status: ChatStatus, reason: string | null, leaveAfter: number | null, now: number): void {
+  setChatStatus(id: string, status: ChatStatus, leaveAfter: number | null, now: number): void {
     this.run(
-      'UPDATE chats SET status = ?, status_reason = ?, leave_after = ?, evaluated_at = ?, updated_at = ? WHERE id = ?',
-      status, reason, leaveAfter, now, now, id,
+      'UPDATE chats SET status = ?, leave_after = ?, evaluated_at = ?, updated_at = ? WHERE id = ?',
+      status, leaveAfter, now, now, id,
     );
   }
 
@@ -319,7 +348,7 @@ export class Store {
     return this.all(`SELECT * FROM chats WHERE type = 'direct' AND status IN (${placeholders}) ORDER BY id`, ...statuses).map(toChat);
   }
 
-  // ---------------------------------------------------------------- identity
+  // ---------------------------------------------------------------- identity & profiles
   /** Resolves a person reference, learning LID↔phone links when both are present. */
   resolve(ref: PersonRef, now: number): ResolvedIdentity {
     const ids = refIds(ref);
@@ -333,7 +362,6 @@ export class Store {
     return { personId: phone ? phoneJid(phone) : ids.jid, phone, jid: ids.jid };
   }
 
-  // ---------------------------------------------------------------- profiles
   bumpLang(personId: string, displayName: string | null, lang: DetectedLang, now: number): void {
     const pt = lang === 'pt' ? 1 : 0;
     const zh = lang === 'zh' ? 1 : 0;
@@ -351,17 +379,28 @@ export class Store {
   }
 
   // ---------------------------------------------------------------- messages
-  /** Inserts a message; duplicates (same chat + WhatsApp id) are ignored. */
-  insertMessage(m: NewMessage, now: number): { id: number; inserted: boolean } {
+  /** Inserts a message (computing `ice_audience` directly on insert); duplicates `(chat_id, wa_id)` are ignored. */
+  insertMessage(m: NewMessage): { id: number; inserted: boolean } {
     return transaction(this.db, () => {
       const mediaStatus: MediaStatus = m.mediaStatus ?? 'none';
+      const isBotInt = m.isBot ? 1 : 0;
       const r = this.run(
-        `INSERT OR IGNORE INTO messages (chat_id, wa_id, sender_id, sender_name, ts, kind, text, lang, quoted_wa_id, quoted_text,
-           is_bot, is_forwarded, audio_seconds, media_ref, media_mime, media_name, media_bytes, media_status, media_extract, transcript_status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        m.chatId, m.waId, m.senderId, m.senderName, m.timestamp, m.kind, m.text, m.lang, m.quotedWaId, m.quotedText,
-        m.isBot ? 1 : 0, m.isForwarded ? 1 : 0, m.audioSeconds, m.mediaRef,
-        m.mediaMime ?? null, m.mediaName ?? null, m.mediaBytes ?? null, mediaStatus, m.mediaExtract ?? null, m.transcriptStatus, now,
+        `INSERT OR IGNORE INTO messages (
+           chat_id, wa_id, sender_id, sender_name, ts, kind, text, lang,
+           is_bot, is_forwarded, ice_audience, audio_seconds, media_ref,
+           media_mime, media_name, media_bytes, media_status, media_text
+         ) VALUES (
+           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+           CASE WHEN ? = 0 THEN (
+             SELECT ice_member FROM chats
+             WHERE id = ? AND status = 'active' AND evaluated_at IS NOT NULL AND ? >= ice_since
+           ) ELSE NULL END,
+           ?, ?, ?, ?, ?, ?, ?
+         )`,
+        m.chatId, m.waId, m.senderId, m.senderName, m.timestamp, m.kind, m.text, m.lang,
+        isBotInt, m.isForwarded ? 1 : 0, isBotInt, m.chatId, m.timestamp,
+        m.audioSeconds, m.mediaRef, m.mediaMime ?? null, m.mediaName ?? null, m.mediaBytes ?? null,
+        mediaStatus, m.mediaText ?? null,
       );
       if (r.changes === 0) {
         const existing = this.get('SELECT id FROM messages WHERE chat_id = ? AND wa_id = ?', m.chatId, m.waId);
@@ -387,15 +426,17 @@ export class Store {
   /** Apply the audience before LIMIT so an absence never masks the last visible messages. */
   recentBefore(chatId: string, beforeId: number, limit: number, audience?: string): StoredMessage[] {
     if (limit <= 0) return [];
-    return this.all(`SELECT * FROM messages WHERE chat_id=? AND id<?
-      AND (? IS NULL OR ice_audience=?) ORDER BY ts DESC, id DESC LIMIT ?`,
-      chatId, beforeId, audience ?? null, audience ?? null, limit).map(toMessage).reverse();
+    return this.all(
+      `SELECT * FROM messages WHERE chat_id = ? AND id < ?
+       AND (? IS NULL OR ice_audience = ?) ORDER BY ts DESC, id DESC LIMIT ?`,
+      chatId, beforeId, audience ?? null, audience ?? null, limit,
+    ).map(toMessage).reverse();
   }
 
   /** The message a lone mention most likely refers to: last non-bot message with text or eligible media (excluding textless `other`). */
   findPreviousRelevant(chatId: string, beforeId: number, excludeSenderId: string): StoredMessage | null {
     const eligible =
-      "(kind IN ('audio', 'video') OR (kind IN ('image', 'document') AND (media_status IN ('done', 'skipped', 'failed') OR (COALESCE(media_status, 'none') = 'none' AND media_ref IS NOT NULL))) OR (text IS NOT NULL AND trim(text) <> ''))";
+      "(kind IN ('audio', 'video') OR (kind IN ('image', 'document') AND (media_status IN ('done', 'skipped', 'failed') OR (media_status = 'none' AND media_ref IS NOT NULL))) OR (text IS NOT NULL AND trim(text) <> ''))";
     const r =
       this.get(
         `SELECT * FROM messages WHERE chat_id = ? AND id < ? AND is_bot = 0 AND ${eligible} AND sender_id <> ? ORDER BY ts DESC, id DESC LIMIT 1`,
@@ -416,43 +457,46 @@ export class Store {
     return [...before.reverse(), ...after].map(toMessage);
   }
 
-  /** Prefer direct authors and recent activity for ICE. FTS5 ranks topical relevance. */
-  search(chats: string | readonly string[], ftsQuery: string, limit: number,
-    options?: { audience: string; terms: string[]; since: number }): StoredMessage[] {
+  /** Prefer direct authors and recent activity for ICE/Admin. FTS5 ranks topical relevance. */
+  search(
+    chats: string | readonly string[],
+    ftsQuery: string,
+    limit: number,
+    options?: { audience: string; terms: string[]; since: number },
+  ): StoredMessage[] {
     if (limit <= 0) return [];
     const groups = typeof chats === 'string' ? [chats] : chats;
     const audience = options?.audience ?? null;
     return this.all(
-      `SELECT m.* FROM message_fts JOIN messages m ON m.id=message_fts.rowid
+      `SELECT m.* FROM message_fts JOIN messages m ON m.id = message_fts.rowid
        WHERE message_fts MATCH ? AND m.chat_id IN (SELECT value FROM json_each(?))
-         AND (? IS NULL OR m.ice_audience=?)
-       ORDER BY (m.is_forwarded=0 AND EXISTS (
-         SELECT 1 FROM json_each(?) WHERE instr(lower(m.sender_name),value)>0)) DESC,
-         (m.ts>=?) DESC, bm25(message_fts), m.ts DESC, m.id DESC LIMIT ?`,
+         AND (? IS NULL OR m.ice_audience = ?)
+       ORDER BY (m.is_forwarded = 0 AND EXISTS (
+         SELECT 1 FROM json_each(?) WHERE instr(lower(m.sender_name), value) > 0)) DESC,
+         (m.ts >= ?) DESC, bm25(message_fts), m.ts DESC, m.id DESC LIMIT ?`,
       ftsQuery, JSON.stringify(groups), audience, audience, JSON.stringify(options?.terms ?? []), options?.since ?? 0, limit,
     ).map(toMessage);
   }
 
-  /** Rebuilds the FTS entry of a message from its sender name, media metadata, original text, transcript, and extract. */
+  /** Rebuilds the FTS entry of a human message from its sender, media metadata, original text, and materialized media text. */
   private reindex(id: number): void {
     this.run('DELETE FROM message_fts WHERE rowid = ?', id);
     const r = this.get(
-      'SELECT sender_name, kind, text, transcript, media_name, media_mime, media_status, media_ref, media_extract, is_bot FROM messages WHERE id = ?',
+      'SELECT sender_name, kind, text, media_name, media_mime, media_status, media_ref, media_text, is_bot FROM messages WHERE id = ?',
       id,
     );
     if (!r || Number(r['is_bot']) === 1) return;
     const kind = String(r['kind']);
     const text = s(r['text']);
-    const transcript = s(r['transcript']);
     const mediaName = s(r['media_name']);
     const mediaMime = s(r['media_mime']);
     const mediaStatus = s(r['media_status']) ?? 'none';
-    const mediaExtract = s(r['media_extract']);
+    const mediaText = s(r['media_text']);
     const hasSearchableMedia =
       (kind === 'image' || kind === 'document') &&
       mediaStatus !== 'skipped' &&
       (mediaStatus === 'done' || r['media_ref'] !== null);
-    if (!text?.trim() && !transcript?.trim() && !mediaName?.trim() && !mediaExtract?.trim() && !hasSearchableMedia) return;
+    if (!text?.trim() && !mediaName?.trim() && !mediaText?.trim() && !hasSearchableMedia) return;
 
     let kindMarker: string | null = null;
     if (kind === 'audio') {
@@ -472,57 +516,129 @@ export class Store {
     }
 
     const cleanName = mediaName ? `${mediaName} ${mediaName.replace(/[_\-.]+/g, ' ')}` : null;
-    const body = [s(r['sender_name']), kindMarker, cleanName, text, transcript, mediaExtract].filter(Boolean).join('\n');
+    const body = [s(r['sender_name']), kindMarker, cleanName, text, mediaText].filter(Boolean).join('\n');
     this.run('INSERT INTO message_fts (rowid, body) VALUES (?, ?)', id, toIndexText(body));
   }
 
-  // ---------------------------------------------------------------- media (images & documents)
-  /** Atomically claims an eligible unopened image/document for on-demand extraction. */
-  claimMedia(id: number): StoredMessage | null {
+  // ---------------------------------------------------------------- unified media & audio
+  /** Atomically claims a specific audio message for transcription. */
+  claimAudio(id: number): StoredMessage | null {
     const row = this.get(
       `UPDATE messages SET media_status = 'processing'
-       WHERE id = ? AND kind IN ('image', 'document')
-         AND COALESCE(media_status, 'none') = 'none' AND media_ref IS NOT NULL
+       WHERE id = ? AND kind = 'audio' AND media_status IN ('pending', 'none') AND media_ref IS NOT NULL
        RETURNING *`,
       id,
     );
     return row ? toMessage(row) : null;
   }
 
-  /** Releases a claimed media item back to `none` (preserving `media_ref` for retry). */
-  releaseMedia(id: number, status: MediaStatus = 'none'): void {
-    this.run("UPDATE messages SET media_status = ? WHERE id = ? AND media_status = 'processing'", status, id);
+  /** Atomically claims an eligible unopened image/document for on-demand extraction. */
+  claimAttachment(id: number): StoredMessage | null {
+    const row = this.get(
+      `UPDATE messages SET media_status = 'processing'
+       WHERE id = ? AND kind IN ('image', 'document') AND media_status = 'none' AND media_ref IS NOT NULL
+       RETURNING *`,
+      id,
+    );
+    return row ? toMessage(row) : null;
   }
 
-  /** Looks up an already-extracted result for an identical file SHA-256 hash. */
-  findMediaExtractByHash(sha256: string): { extract: string; model: string } | null {
+  /** Claims the oldest ready pending audio from a freshly active chat, respecting retry backoff and cursor. */
+  claimNextAudio(now: number, afterId: number): StoredMessage | null {
     const r = this.get(
-      `SELECT media_extract, media_model FROM messages
-       WHERE media_sha256 = ? AND media_status = 'done' AND media_extract IS NOT NULL
+      `UPDATE messages SET media_status = 'processing'
+       WHERE id = (
+         SELECT m.id FROM messages m
+         JOIN chats c ON c.id = m.chat_id
+         WHERE c.status = 'active'
+           AND (c.type = 'direct' OR c.evaluated_at IS NOT NULL)
+           AND m.kind = 'audio'
+           AND m.media_status = 'pending'
+           AND m.media_ref IS NOT NULL
+           AND (m.media_next_retry_at IS NULL OR m.media_next_retry_at <= ?)
+           AND m.id > ?
+         ORDER BY m.id LIMIT 1
+       )
+       RETURNING *`,
+      now, afterId,
+    );
+    return r ? toMessage(r) : null;
+  }
+
+  /** Looks up an already-processed media result scoped by both `kind` and SHA-256 hash (human messages only). */
+  findMediaByHash(kind: MessageKind, sha256: string): { text: string; lang: DetectedLang } | null {
+    const r = this.get(
+      `SELECT media_text, lang FROM messages
+       WHERE kind = ? AND media_sha256 = ? AND media_status = 'done' AND media_text IS NOT NULL AND is_bot = 0
        ORDER BY id DESC LIMIT 1`,
-      sha256,
+      kind, sha256,
     );
     if (!r) return null;
-    return { extract: String(r['media_extract']), model: s(r['media_model']) ?? 'reused' };
+    return {
+      text: String(r['media_text']),
+      lang: (s(r['lang']) as DetectedLang | null) ?? 'und',
+    };
   }
 
-  /** Saves structured extraction without overwriting caption (`text`), clears `media_ref`, and reindexes FTS. */
-  completeMediaExtract(id: number, extract: string, model: string, sha256: string, actualBytes?: number): void {
+  /** Stores audio transcript + detected language, drops `media_ref`, enqueues eligible late transcriptions, and reindexes. */
+  completeAudio(id: number, transcript: string, lang: DetectedLang, audioSha256?: string): void {
+    transaction(this.db, () => {
+      const prev = this.get('SELECT media_text, is_bot, is_forwarded, chat_id FROM messages WHERE id = ?', id);
+      this.run(
+        `UPDATE messages
+         SET media_text = ?, lang = ?, media_sha256 = COALESCE(?, media_sha256),
+             media_status = 'done', media_next_retry_at = NULL, media_ref = NULL
+         WHERE id = ?`,
+        transcript, lang, audioSha256 ?? null, id,
+      );
+      if (prev && Number(prev['is_bot']) === 0 && s(prev['media_text']) !== transcript) {
+        const chat = this.get('SELECT memory_scope, memory_through FROM chats WHERE id = ?', String(prev['chat_id']));
+        const scope = s(chat?.['memory_scope']);
+        const through = Number(chat?.['memory_through'] ?? 0);
+        const forwarded = Number(prev['is_forwarded']) === 1;
+        if (scope && through >= id && !(forwarded && isPersonalMemoryScope(scope))) {
+          const inserted = this.get(
+            'INSERT OR REPLACE INTO memory_changes (scope, message_id) VALUES (?, ?) RETURNING seq',
+            scope, id,
+          );
+          if (inserted) {
+            this.run('UPDATE memories SET wanted = MAX(wanted, ?) WHERE scope = ?', Number(inserted['seq']), scope);
+          }
+        }
+      }
+      this.reindex(id);
+    });
+  }
+
+  /** Stores image/document extraction without overwriting caption (`text`), clears `media_ref`, and reindexes FTS. */
+  completeAttachment(id: number, extract: string, sha256: string, actualBytes?: number): void {
     transaction(this.db, () => {
       this.run(
         `UPDATE messages
-         SET media_extract = ?, media_model = ?, media_sha256 = ?,
-             media_bytes = COALESCE(?, media_bytes),
+         SET media_text = ?, media_sha256 = ?, media_bytes = COALESCE(?, media_bytes),
              media_status = 'done', media_ref = NULL
          WHERE id = ?`,
-        extract, model, sha256, actualBytes ?? null, id,
+        extract, sha256, actualBytes ?? null, id,
       );
       this.reindex(id);
     });
   }
 
-  /** Marks media extraction failed; clears `media_ref` ONLY on permanent failure. */
-  failMedia(id: number, permanent: boolean): StoredMessage | null {
+  /** Records an audio failure; terminal failure (`retryAt === null`) drops `media_ref`. */
+  failAudio(id: number, retryAt: number | null): StoredMessage {
+    const row = this.get(
+      `UPDATE messages
+       SET media_attempts = media_attempts + 1,
+           media_status = ?, media_next_retry_at = ?,
+           media_ref = CASE WHEN ? IS NULL THEN NULL ELSE media_ref END
+       WHERE id = ? RETURNING *`,
+      retryAt === null ? 'failed' : 'pending', retryAt, retryAt, id,
+    );
+    return toMessage(row!);
+  }
+
+  /** Marks image/document extraction failed; clears `media_ref` ONLY on permanent failure. */
+  failAttachment(id: number, permanent: boolean): StoredMessage | null {
     const row = this.get(
       `UPDATE messages
        SET media_status = ?, media_ref = CASE WHEN ? = 1 THEN NULL ELSE media_ref END
@@ -530,6 +646,11 @@ export class Store {
       permanent ? 'failed' : 'none', permanent ? 1 : 0, id,
     );
     return row ? toMessage(row) : null;
+  }
+
+  /** Releases a claimed audio/media item back to a non-processing status without counting an attempt. */
+  releaseMedia(id: number, status: MediaStatus): void {
+    this.run("UPDATE messages SET media_status = ? WHERE id = ? AND media_status = 'processing'", status, id);
   }
 
   /** Permanently skips an unsupported or oversized file, drops `media_ref`, and refreshes FTS. */
@@ -545,16 +666,24 @@ export class Store {
     });
   }
 
-  /** Startup recovery: resets interrupted in-flight media extractions without losing `media_ref`. */
-  recoverStaleMedia(): number {
-    return this.run(
+  /** Startup recovery: resets interrupted in-flight audio (preserving queue semantics) and attachments. */
+  recoverStaleMedia(audioTargetStatus: MediaStatus): { audio: number; media: number } {
+    const audio = this.run(
+      `UPDATE messages
+       SET media_status = CASE WHEN media_ref IS NULL THEN 'failed' ELSE ? END,
+           media_next_retry_at = NULL
+       WHERE kind = 'audio' AND media_status = 'processing'`,
+      audioTargetStatus,
+    ).changes;
+    const media = this.run(
       `UPDATE messages
        SET media_status = CASE WHEN media_ref IS NULL THEN 'failed' ELSE 'none' END
-       WHERE media_status = 'processing'`,
+       WHERE kind IN ('image', 'document') AND media_status = 'processing'`,
     ).changes;
+    return { audio, media };
   }
 
-  /** Returns recent eligible unopened images/documents within the age window for contextual selection (respecting optional ICE audience). */
+  /** Returns recent eligible unopened images/documents within the age window for contextual selection. */
   recentPendingMedia(
     chatIds: readonly string[],
     beforeId: number,
@@ -572,7 +701,7 @@ export class Store {
          AND ts >= ?
          AND is_bot = 0
          AND kind IN ('image', 'document')
-         AND COALESCE(media_status, 'none') = 'none'
+         AND media_status = 'none'
          AND media_ref IS NOT NULL
          AND (? IS NULL OR chat_id IN (SELECT value FROM json_each(?)) OR ice_audience = ?)
        ORDER BY ts DESC, id DESC LIMIT ?`,
@@ -580,113 +709,15 @@ export class Store {
     ).map(toMessage);
   }
 
-  // ---------------------------------------------------------------- transcripts
-  /** Atomically claims a specific message for transcription. */
-  claimTranscript(id: number): StoredMessage | null {
-    const row = this.get(`UPDATE messages SET transcript_status = 'processing'
-      WHERE id=? AND kind='audio' AND transcript_status IN ('pending', 'none') AND media_ref IS NOT NULL RETURNING *`, id);
-    return row ? toMessage(row) : null;
-  }
-
-  /** Claims the oldest ready pending transcription from a freshly active chat, respecting retry backoff and cursor. */
-  claimNextTranscript(now: number, afterId: number): StoredMessage | null {
-    const r = this.get(
-      `UPDATE messages SET transcript_status = 'processing'
-       WHERE id = (
-         SELECT m.id FROM messages m
-         JOIN chats c ON c.id = m.chat_id
-         WHERE c.status = 'active'
-           AND (c.type = 'direct' OR c.evaluated_at IS NOT NULL)
-           AND m.transcript_status = 'pending'
-           AND m.media_ref IS NOT NULL
-           AND (m.transcript_next_retry_at IS NULL OR m.transcript_next_retry_at <= ?)
-           AND m.id > ?
-         ORDER BY m.id LIMIT 1
-       )
-       RETURNING *`,
-      now, afterId,
-    );
-    return r ? toMessage(r) : null;
-  }
-
-  /** Looks up an already-completed transcript for an identical audio content hash (SHA-256). */
-  findTranscriptByAudioHash(sha256: string): { transcript: string; lang: DetectedLang; model: string } | null {
-    const r = this.get(
-      `SELECT transcript, transcript_lang, transcript_model FROM messages
-       WHERE audio_sha256 = ? AND transcript_status = 'done' AND transcript IS NOT NULL
-       ORDER BY id DESC LIMIT 1`,
-      sha256,
-    );
-    if (!r) return null;
-    return {
-      transcript: String(r['transcript']),
-      lang: (s(r['transcript_lang']) as DetectedLang | null) ?? 'und',
-      model: s(r['transcript_model']) ?? 'reused',
-    };
-  }
-
-  /** Stores the transcript, optional audio content hash, drops media_ref, and reindexes. */
-  completeTranscript(id: number, transcript: string, lang: DetectedLang, model: string, audioSha256?: string): void {
-    transaction(this.db, () => {
-      this.run(
-        `UPDATE messages SET transcript = ?, transcript_lang = ?, transcript_model = ?, audio_sha256 = COALESCE(?, audio_sha256),
-           transcript_status = 'done', transcript_next_retry_at = NULL, media_ref = NULL WHERE id = ?`,
-        transcript, lang, model, audioSha256 ?? null, id,
-      );
-      const dropped = this.get(
-        `DELETE FROM memory_changes WHERE message_id = ? AND (scope LIKE 'ice:%' OR scope = ?)
-           AND EXISTS (SELECT 1 FROM messages WHERE id = ? AND is_forwarded = 1)
-         RETURNING scope`,
-        id, ADMIN_MEMORY_SCOPE, id,
-      );
-      if (dropped?.['scope']) {
-        const scope = String(dropped['scope']);
-        this.run(
-          `UPDATE memories SET wanted = MAX(cursor, COALESCE((SELECT MAX(seq) FROM memory_changes WHERE scope = ?), 0))
-           WHERE scope = ?`,
-          scope, scope,
-        );
-      }
-      this.reindex(id);
-    });
-  }
-
-  /** A terminal failure discards the download reference. */
-  failTranscript(id: number, retryAt: number | null): StoredMessage {
-    const row = this.get(
-      `UPDATE messages SET transcript_attempts = transcript_attempts + 1,
-         transcript_status = ?, transcript_next_retry_at = ?, media_ref = CASE WHEN ? IS NULL THEN NULL ELSE media_ref END
-       WHERE id = ? RETURNING *`,
-      retryAt === null ? 'failed' : 'pending', retryAt, retryAt, id,
-    );
-    return toMessage(row!);
-  }
-
-  /** Returns a claimed message to the queue without counting an attempt (e.g. budget deferral). */
-  releaseTranscript(id: number, status: TranscriptStatus = 'pending'): void {
-    this.run("UPDATE messages SET transcript_status = ? WHERE id = ? AND transcript_status = 'processing'", status, id);
-  }
-
-  /** Startup recovery (single-instance): immediately recovers all interrupted 'processing' transcriptions. */
-  recoverStaleTranscripts(targetStatus: TranscriptStatus = 'pending'): number {
-    return this.run(
-      `UPDATE messages
-       SET transcript_status = CASE WHEN media_ref IS NULL THEN 'failed' ELSE ? END,
-           transcript_next_retry_at = NULL
-       WHERE transcript_status = 'processing'`,
-      targetStatus,
-    ).changes;
-  }
-
   // ---------------------------------------------------------------- requests
   insertRequest(
-    r: { chatId: string; triggerMessageId: number; requesterId: string; intent: Intent; instruction: string; targetKind: string },
+    r: { chatId: string; triggerMessageId: number; requesterId: string; intent: Intent; targetKind: string },
     now: number,
   ): { id: number; inserted: boolean } {
     const res = this.run(
-      `INSERT OR IGNORE INTO requests (chat_id, trigger_message_id, requester_id, intent, instruction, target_kind, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
-      r.chatId, r.triggerMessageId, r.requesterId, r.intent, r.instruction, r.targetKind, now, now,
+      `INSERT OR IGNORE INTO requests (chat_id, trigger_message_id, requester_id, intent, target_kind, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
+      r.chatId, r.triggerMessageId, r.requesterId, r.intent, r.targetKind, now, now,
     );
     if (res.changes === 1) return { id: res.lastInsertRowid, inserted: true };
     const existing = this.get('SELECT id FROM requests WHERE trigger_message_id = ?', r.triggerMessageId);
@@ -701,11 +732,10 @@ export class Store {
   requestByResponseMessage(messageId: number) {
     const r = this.get('SELECT id, target_message_id, sources FROM requests WHERE response_message_id = ?', messageId);
     return r
-      ? { id: Number(r.id), targetMessageId: n(r.target_message_id), sources: r.sources ? JSON.parse(String(r.sources)) as number[] : [] }
+      ? { id: Number(r.id), targetMessageId: n(r.target_message_id), sources: r.sources ? (JSON.parse(String(r.sources)) as number[]) : [] }
       : null;
   }
 
-  /** Startup recovery (single-instance): immediately expires all interrupted pending requests. */
   expirePendingRequests(now: number, reason: string): number {
     return this.run(
       "UPDATE requests SET status = 'expired', status_reason = ?, updated_at = ? WHERE status = 'pending'",
@@ -773,7 +803,6 @@ export class Store {
     });
   }
 
-  /** Deletes any active reaction for (bot message, resolved participant or its known LID aliases). */
   deleteReaction(messageId: number, participantId: string, extraAliases: readonly string[] = [], phone: string | null = null): boolean {
     const aliases = this.reactionAliases(participantId, extraAliases, phone);
     return (
@@ -799,5 +828,92 @@ export class Store {
       emoji: String(r['emoji']) as FeedbackEmoji,
       timestamp: Number(r['ts']),
     }));
+  }
+
+  // ---------------------------------------------------------------- personal numbered items (tasks & schedules)
+  private deleteOwnerItems(table: 'tasks' | 'scheduled_messages', owner: string, ids: readonly number[]): { removed: number[]; missing: number[] } {
+    const deleted = new Set(
+      this.all(`DELETE FROM ${table} WHERE owner = ? AND id IN (SELECT value FROM json_each(?)) RETURNING id`, owner, JSON.stringify(ids))
+        .map((r) => Number(r['id'])),
+    );
+    const removed: number[] = [];
+    const missing: number[] = [];
+    for (const id of ids) (deleted.has(id) ? removed : missing).push(id);
+    return { removed, missing };
+  }
+
+  private compactOwnerItems<T extends { id: number }>(table: 'tasks' | 'scheduled_messages', owner: string, items: T[]): T[] {
+    if (items.every((item, i) => item.id === i + 1)) return items;
+    return transaction(this.db, () =>
+      items.map((item, i) => {
+        const nextId = i + 1;
+        if (item.id !== nextId) this.run(`UPDATE ${table} SET id = ? WHERE owner = ? AND id = ?`, nextId, owner, item.id);
+        return { ...item, id: nextId };
+      }),
+    );
+  }
+
+  createTask(owner: string, chatId: string, text: string, now: number): StoredTask {
+    return toTask(
+      this.get(
+        `INSERT INTO tasks (owner, id, chat_id, text, created_at)
+         SELECT ?, COALESCE(MAX(id), 0) + 1, ?, ?, ?
+         FROM tasks WHERE owner = ?
+         RETURNING owner, id, chat_id, text, created_at`,
+        owner, chatId, text, now, owner,
+      )!,
+    );
+  }
+
+  listOpenTasks(owner: string): StoredTask[] {
+    return this.all('SELECT owner, id, chat_id, text, created_at FROM tasks WHERE owner = ? ORDER BY id ASC', owner).map(toTask);
+  }
+
+  deleteTasks(owner: string, ids: readonly number[]): { closed: number[]; missing: number[] } {
+    const { removed, missing } = this.deleteOwnerItems('tasks', owner, ids);
+    return { closed: removed, missing };
+  }
+
+  compactTasks(owner: string): StoredTask[] {
+    return this.compactOwnerItems('tasks', owner, this.listOpenTasks(owner));
+  }
+
+  createSchedule(owner: string, targetChatId: string, text: string, sendAt: number, now: number): StoredSchedule {
+    return toSchedule(
+      this.get(
+        `INSERT INTO scheduled_messages (owner, id, target_chat_id, text, send_at, created_at)
+         SELECT ?, COALESCE(MAX(id), 0) + 1, ?, ?, ?, ?
+         FROM scheduled_messages WHERE owner = ?
+         RETURNING owner, id, target_chat_id, text, send_at, created_at`,
+        owner, targetChatId, text, sendAt, now, owner,
+      )!,
+    );
+  }
+
+  listPendingSchedules(owner: string): StoredSchedule[] {
+    return this.all(
+      'SELECT owner, id, target_chat_id, text, send_at, created_at FROM scheduled_messages WHERE owner = ? ORDER BY id ASC',
+      owner,
+    ).map(toSchedule);
+  }
+
+  listDueSchedules(now: number): StoredSchedule[] {
+    return this.all(
+      'SELECT owner, id, target_chat_id, text, send_at, created_at FROM scheduled_messages WHERE send_at <= ? ORDER BY send_at ASC, owner ASC, id ASC',
+      now,
+    ).map(toSchedule);
+  }
+
+  deleteSchedules(owner: string, ids: readonly number[]): { deleted: number[]; missing: number[] } {
+    const { removed, missing } = this.deleteOwnerItems('scheduled_messages', owner, ids);
+    return { deleted: removed, missing };
+  }
+
+  deleteSchedule(owner: string, id: number): boolean {
+    return this.run('DELETE FROM scheduled_messages WHERE owner = ? AND id = ?', owner, id).changes === 1;
+  }
+
+  compactSchedules(owner: string): StoredSchedule[] {
+    return this.compactOwnerItems('scheduled_messages', owner, this.listPendingSchedules(owner));
   }
 }

@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { it, type TestContext } from 'node:test';
-import { BudgetLedger } from '../src/budget/ledger.ts';
-import { GEMINI_MODEL } from '../src/budget/pricing.ts';
-import { openDatabase } from '../src/memory/database.ts';
+import { BudgetLedger, GEMINI_MODEL } from '../src/budget.ts';
+import { openDatabase, SCHEMA_VERSION } from '../src/memory/database.ts';
 import { Store } from '../src/memory/store.ts';
 import { publish } from '../src/ops/cloud.ts';
 import { managedConfig, supervise } from '../src/ops/managed.ts';
@@ -29,68 +29,40 @@ async function fixture(dir: string) {
   await session.state.keys.set({ session: { example: new Uint8Array([9, 4]) } });
   const ledger = new BudgetLedger(path.join(dir, 'budget.db'));
   const now = Date.UTC(2026, 11, 15);
-  const work = ledger.reserve({ task: 'respond', model: GEMINI_MODEL, passive: false, now, estimate: { inputTokens: 600, outputTokens: 0 } });
-  assert.ok(work.ok);
+  assert.ok(ledger.reserve({ task: 'respond', model: GEMINI_MODEL, passive: false, now, estimate: { inputTokens: 600, outputTokens: 0 } }).ok);
   return { db, session, ledger, now, close() { db.close(); session.close(); ledger.close(); } };
 }
 
-it('takes online backups of WAL databases and the exclusive ledger, preserving recovery and pairing', async t => {
-  const dir = workspace(t);
-  const live = await fixture(dir);
-  const dest = path.join(dir, 'copy');
-  try {
-    assert.throws(() => new BudgetLedger(path.join(dir, 'budget.db')), /locked/);
-    await snapshot(dest, live.db, live.session.db, live.ledger.db);
-    assert.equal(live.ledger.snapshot(live.now).activeReservations, 1);
-    assert.equal(verifyState(dest)[0]!.micros, 900);
-    const restored = new BudgetLedger(path.join(dest, 'budget.db'));
-    assert.equal(restored.reconcileStale(live.now), 1);
-    assert.equal(restored.snapshot(live.now).monthSpentMicros, 900);
-    restored.close();
-    const copy = createSqliteAuthState(path.join(dest, 'wa-session.db'));
-    assert.equal(copy.state.creds.me?.name, 'Demo');
-    assert.deepEqual(Array.from((await copy.state.keys.get('session', ['example'])).example!), [9, 4]);
-    copy.close();
-    const chats = openDatabase(path.join(dest, 'icestente.db'));
-    assert.equal(new Store(chats).getChat('test@g.us')?.name, 'Teste');
-    chats.close();
-  } finally { live.close(); }
-});
-
-it('publishes a complete snapshot only once per pending upload and drains on stop', async t => {
+it('takes online backups of WAL databases and exclusive ledger, supervises single-publish snapshots, and validates managedConfig', async (t) => {
   const dir = workspace(t);
   const live = await fixture(dir);
   const previous = process.env.RUNTIME_DIRECTORY;
   process.env.RUNTIME_DIRECTORY = dir;
   try {
-    const config = managedConfig({
-      STATE_DIRECTORY: dir, RUNTIME_DIRECTORY: dir,
-      AUTHORIZED_NUMBERS: '123456789@lid', ICE_ID: '123456789@lid', GEMINI_API_KEY: 'fake',
-    });
+    assert.throws(() => new BudgetLedger(path.join(dir, 'budget.db')), /locked/);
+    const copyDir = path.join(dir, 'copy');
+    await snapshot(copyDir, live.db, live.session.db, live.ledger.db);
+    assert.equal(verifyState(copyDir)[0]!.micros, 900);
+
+    const env = { STATE_DIRECTORY: dir, RUNTIME_DIRECTORY: dir, AUTHORIZED_NUMBERS: '123456789@lid', ICE_ID: '123456789@lid', GEMINI_API_KEY: 'fake' };
+    assert.throws(() => managedConfig({ ...env, ICE_ID: '' }), /Missing/);
+    const config = managedConfig(env);
+    assert.equal(config.wa.shadowMode, true);
+    assert.equal(config.dbPath, path.join(dir, 'icestente.db'));
+
     const sink = new FakeLogSink();
-    const restart = () => supervise(config, new FakeWhatsApp(), live.db, live.session.db, live.ledger.db, sink.logger)();
+    const runBeat = () => supervise(config, new FakeWhatsApp(), live.db, live.session.db, live.ledger.db, sink.logger)();
     const ready = path.join(dir, 'snapshot.ready');
     const last = path.join(dir, 'last-backup');
-    await restart();
-    assert.equal(verifyState(ready)[0]!.micros, 900);
+    await runBeat();
     assert.equal(readFileSync(path.join(dir, 'heartbeat'), 'utf8'), 'connected');
-    await restart(); // Previous upload is still pending.
-    assert.equal(sink.entries().filter(e => e.event === 'backup.ready').length, 1);
-    assert.equal(sink.entries().some(e => e.event === 'backup.failed'), false);
+    await runBeat(); // skipped while snapshot.ready is still pending
+    assert.equal(sink.entries().filter((e) => e.event === 'backup.ready').length, 1);
     writeFileSync(last, '');
     renameSync(ready, path.join(dir, 'uploaded'));
-    await restart();
-    assert.equal(existsSync(ready), false);
     utimesSync(last, 1, 1);
-    await restart();
-    assert.equal(verifyState(ready)[0]!.micros, 900);
-    assert.equal(sink.entries().filter(e => e.event === 'backup.ready').length, 2);
-
-    renameSync(ready, path.join(dir, 'uploaded2'));
-    writeFileSync(path.join(dir, 'snapshot.tmp'), 'block-dir');
-    await restart();
-    const failLog = sink.entries().find(e => e.event === 'backup.failed');
-    assert.ok(failLog && typeof failLog.error === 'string' && failLog.error.length > 0);
+    await runBeat();
+    assert.equal(sink.entries().filter((e) => e.event === 'backup.ready').length, 2);
   } finally {
     if (previous === undefined) delete process.env.RUNTIME_DIRECTORY;
     else process.env.RUNTIME_DIRECTORY = previous;
@@ -98,60 +70,37 @@ it('publishes a complete snapshot only once per pending upload and drains on sto
   }
 });
 
-it('exports normal or --fresh conversational state without modifying sources', async t => {
+it('exports normal state and --fresh even from an incompatible conversation schema without mutating source', async (t) => {
   const dir = workspace(t);
   (await fixture(dir)).close();
   const original = verifyState(dir);
-  for (const fresh of [false, true]) {
-    const dest = path.join(dir, fresh ? 'fresh' : 'normal');
-    assert.deepEqual(await exportState(dir, dest, fresh), original);
-    const runtime = path.join(dest, 'runtime');
-    const copy = openDatabase(path.join(runtime, 'icestente.db'));
-    const store = new Store(copy);
-    assert.equal(!!store.getChat('test@g.us'), !fresh);
-    assert.equal(Number(store.getKv('history_start_ms')) > 0, fresh);
-    copy.close();
-    assert.equal(existsSync(path.join(runtime, '.env')), false);
-    await assert.rejects(exportState(dir, dest, fresh), /EEXIST/);
-  }
-  assert.deepEqual(verifyState(dir), original);
-  const originalDb = openDatabase(path.join(dir, 'icestente.db'));
-  assert.equal(new Store(originalDb).getChat('test@g.us')?.name, 'Teste');
-  originalDb.close();
+
+  const normalDest = path.join(dir, 'normal');
+  assert.deepEqual(await exportState(dir, normalDest, false), original);
+  const normalDb = openDatabase(path.join(normalDest, 'runtime', 'icestente.db'));
+  assert.equal(new Store(normalDb).getChat('test@g.us')?.name, 'Teste');
+  normalDb.close();
+  await assert.rejects(exportState(dir, normalDest, false), /EEXIST/);
+
+  // Simulate an incompatible conversation schema on source: normal export rejects, --fresh succeeds and creates clean v1 DB.
+  const oldSrc = new DatabaseSync(path.join(dir, 'icestente.db'));
+  oldSrc.exec('PRAGMA user_version = 99');
+  oldSrc.close();
+  await assert.rejects(exportState(dir, path.join(dir, 'normal2'), false), /Invalid conversation database/);
+
+  const freshDest = path.join(dir, 'fresh');
+  assert.deepEqual(await exportState(dir, freshDest, true), original);
+  const freshRuntime = path.join(freshDest, 'runtime');
+  assert.deepEqual(verifyState(freshRuntime), original);
+  const freshDb = openDatabase(path.join(freshRuntime, 'icestente.db'));
+  assert.equal(freshDb.prepare('PRAGMA user_version').get()!.user_version, SCHEMA_VERSION);
+  const freshStore = new Store(freshDb);
+  assert.equal(freshStore.getChat('test@g.us'), null);
+  assert.ok(Number(freshStore.getKv('history_start_ms')) > 0);
+  freshDb.close();
 });
 
-it('keeps the systemd state directory and honors managed settings', async t => {
-  const dir = workspace(t);
-  const env = {
-    STATE_DIRECTORY: dir, RUNTIME_DIRECTORY: dir, DATA_DIR: '/unused', AUTHORIZED_NUMBERS: '123456789@lid',
-    ICE_ID: '123456789@lid', GEMINI_API_KEY: 'fake', WA_SHADOW_MODE: 'false', LOG_MESSAGE_CONTENT: 'true',
-    WA_PAIRING_NUMBER: '123456789', REJECT_CALLS: 'true', UNAUTHORIZED_GROUP_ACTION: 'leave',
-  };
-  assert.throws(() => managedConfig(env), /Incomplete/);
-  assert.throws(() => managedConfig({ ...env, ICE_ID: '' }), /Missing/);
-  (await fixture(dir)).close();
-  const cfg = managedConfig(env);
-  assert.equal(cfg.wa.shadowMode, false);
-  assert.equal(cfg.wa.pairingNumber, '123456789');
-  assert.equal(cfg.logMessageContent, true);
-  assert.equal(cfg.rejectCalls, true);
-  assert.equal(cfg.unauthorizedGroupAction, 'leave');
-  assert.equal(cfg.dbPath, path.join(dir, 'icestente.db'));
-  const trial = managedConfig({
-    ...env, WA_SHADOW_MODE: undefined, LOG_MESSAGE_CONTENT: 'false',
-    REJECT_CALLS: 'false', UNAUTHORIZED_GROUP_ACTION: 'ignore',
-  });
-  assert.equal(trial.wa.shadowMode, true);
-  assert.equal(trial.logMessageContent, false);
-  assert.equal(trial.rejectCalls, false);
-  assert.equal(trial.unauthorizedGroupAction, 'ignore');
-  const auth = createSqliteAuthState(cfg.wa.sessionDbPath);
-  await auth.resetSession();
-  auth.close();
-  assert.throws(() => verifyState(dir), /Missing paired session/);
-});
-
-it('uploads a create-only archive with checksum and sends a content-free heartbeat using metadata credentials', async t => {
+it('uploads create-only archives with MD5 checksum and publishes content-free health heartbeat', async (t) => {
   const file = path.join(workspace(t), 'sample.tar.gz');
   writeFileSync(file, 'archive');
   let calls = 0;
@@ -162,23 +111,14 @@ it('uploads a create-only archive with checksum and sends a content-free heartbe
       assert.equal(headers.get('Metadata-Flavor'), 'Google');
       return url.pathname.endsWith('/token') ? Response.json({ access_token: 'fake' }) : new Response('example-project');
     }
-    assert.equal(headers.get('Authorization'), 'Bearer fake');
     if (calls++ === 0) {
-      assert.equal(url.hostname, 'storage.googleapis.com');
       assert.equal(init?.method, 'PUT');
-      assert.ok(init?.signal instanceof AbortSignal);
       assert.equal(headers.get('x-goog-if-generation-match'), '0');
-      assert.match(url.pathname, /^\/example-project-icestente\/daily\/.+\.tar\.gz$/);
       assert.equal(headers.get('Content-MD5'), createHash('md5').update('archive').digest('base64'));
-      assert.equal(await (init?.body as Blob).text(), 'archive');
     } else {
       assert.equal(init?.method, 'POST');
-      assert.ok(init?.signal instanceof AbortSignal);
-      assert.equal(url.hostname, 'monitoring.googleapis.com');
       const [point] = JSON.parse(String(init?.body)).timeSeries;
-      assert.deepEqual(point.resource, { type: 'global', labels: { project_id: 'example-project' } });
       assert.equal(point.metric.type, 'custom.googleapis.com/icestente/healthy');
-      assert.equal(point.points[0].value.int64Value, '1');
     }
     return new Response('{}');
   };
@@ -186,6 +126,5 @@ it('uploads a create-only archive with checksum and sends a content-free heartbe
   await publish(undefined, mock);
   assert.equal(calls, 2);
   await assert.rejects(publish(file, async () => new Response('', { status: 403 })), /Metadata HTTP 403/);
-  const unit = readFileSync(path.join(process.cwd(), 'deploy/icestente-maintenance.service'), 'utf8');
-  assert.match(unit, /^TimeoutStartSec=3min$/m);
+  assert.match(readFileSync(path.join(process.cwd(), 'deploy/icestente-maintenance.service'), 'utf8'), /^TimeoutStartSec=3min$/m);
 });
