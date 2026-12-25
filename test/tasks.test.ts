@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import { buildRespondUserPrompt } from '../src/ai/prompts.ts';
 import { SinoBridgeEngine } from '../src/app/engine.ts';
@@ -13,7 +12,6 @@ import { createLocalClock, isCreatedBeforeLocalNine, isWeekday, parseTaskCommand
 import type { InboundMessage } from '../src/domain/types.ts';
 import { openDatabase } from '../src/memory/database.ts';
 import { Store } from '../src/memory/store.ts';
-import { TaskStore } from '../src/memory/tasks-store.ts';
 import { FakeClock, FakeLlm, FakeLogSink, FakeWhatsApp, makeTestConfig } from './fakes.ts';
 
 const ADMIN1 = '5511999991111@s.whatsapp.net';
@@ -67,7 +65,7 @@ function dmMsg(
 }
 
 describe('Fatia 3 — User tasks (Admin & ICE DMs)', () => {
-  it('parses /t and multi-ID /ok commands, checks local weekday/09:00 rules, and adds tasks additively to legacy v5 DBs', () => {
+  it('parses /t and multi-ID /ok commands, checks local weekday/09:00 rules, and renders <OPEN_TASKS> only when non-empty', () => {
     assert.deepEqual(parseTaskCommand('  /T  '), { kind: 'list' });
     assert.deepEqual(parseTaskCommand('/t Enviar fatura\npara Deborah'), { kind: 'add', text: 'Enviar fatura para Deborah' });
     assert.deepEqual(parseTaskCommand('/OK 2'), { kind: 'done', ids: [2] });
@@ -94,49 +92,6 @@ describe('Fatia 3 — User tasks (Admin & ICE DMs)', () => {
     };
     assert.equal(buildRespondUserPrompt(basePrompt).includes('<OPEN_TASKS>'), false);
     assert.match(buildRespondUserPrompt({ ...basePrompt, tasks: ['#1 Revisar BL'] }), /<OPEN_TASKS>\n#1 Revisar BL\n<\/OPEN_TASKS>/);
-
-    // Additive v5 schema check on a legacy v5 database without `tasks`.
-    const dir = mkdtempSync(path.join(tmpdir(), 'sinobridge-tasks-v5-'));
-    try {
-      const legacyFile = path.join(dir, 'legacy-v5.db');
-      const legacy = new DatabaseSync(legacyFile);
-      legacy.exec(`
-        CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
-        CREATE TABLE chats (id TEXT PRIMARY KEY, type TEXT NOT NULL, name TEXT, status TEXT NOT NULL DEFAULT 'unknown',
-          status_reason TEXT, leave_after INTEGER, ice_member TEXT, ice_since INTEGER, memory_scope TEXT,
-          memory_through INTEGER NOT NULL DEFAULT 0, evaluated_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
-        CREATE TABLE messages (id INTEGER PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id), wa_id TEXT NOT NULL,
-          sender_id TEXT NOT NULL, sender_name TEXT, ts INTEGER NOT NULL, kind TEXT NOT NULL, text TEXT,
-          lang TEXT NOT NULL DEFAULT 'und', quoted_wa_id TEXT, quoted_text TEXT, is_bot INTEGER NOT NULL DEFAULT 0,
-          is_forwarded INTEGER NOT NULL DEFAULT 0, ice_audience TEXT, audio_seconds INTEGER, media_ref TEXT,
-          transcript TEXT, transcript_lang TEXT, transcript_status TEXT NOT NULL DEFAULT 'none',
-          transcript_attempts INTEGER NOT NULL DEFAULT 0, transcript_model TEXT, transcript_next_retry_at INTEGER,
-          audio_sha256 TEXT, created_at INTEGER NOT NULL, UNIQUE (chat_id, wa_id));
-        CREATE VIRTUAL TABLE message_fts USING fts5 (body, tokenize = 'unicode61 remove_diacritics 2');
-        CREATE TABLE requests (id INTEGER PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id),
-          trigger_message_id INTEGER NOT NULL UNIQUE REFERENCES messages(id), requester_id TEXT NOT NULL,
-          intent TEXT NOT NULL, instruction TEXT NOT NULL, target_kind TEXT NOT NULL,
-          target_message_id INTEGER REFERENCES messages(id), response_lang TEXT, status TEXT NOT NULL,
-          status_reason TEXT, response_message_id INTEGER REFERENCES messages(id), sources TEXT, model TEXT,
-          cost_micros INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
-        PRAGMA user_version=5;
-      `);
-      legacy.close();
-
-      const migrated = openDatabase(legacyFile);
-      try {
-        assert.equal(migrated.prepare('PRAGMA user_version').get()!.user_version, 5);
-        const cols = (migrated.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>).map((c) => c.name);
-        assert.deepEqual(cols, ['owner', 'id', 'chat_id', 'text', 'created_at']);
-        new Store(migrated).ensureChat(ADMIN1, 'direct', 'Daniel', 1000);
-        assert.equal(new TaskStore(migrated).createTask('admin', ADMIN1, 'Revisar BL', 1000).id, 1);
-        assert.deepEqual(migrated.prepare('PRAGMA foreign_key_check').all(), []);
-      } finally {
-        migrated.close();
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 
   it('keeps task traffic out of message history/FTS5, supports multi-/ok, numbering reset, ICE zh fallback, dedup, and strict Admin/ICE isolation', async () => {
@@ -175,6 +130,18 @@ describe('Fatia 3 — User tasks (Admin & ICE DMs)', () => {
     await engine.onMessage(dmMsg(ADMIN2, '/ok 4', clock.now() + 9000));
     assert.deepEqual(engine.tasks.listOpenTasks('admin'), []);
     await engine.onMessage(dmMsg(ADMIN1, '/t Nova primeira tarefa', clock.now() + 10_000));
+    assert.deepEqual(engine.tasks.listOpenTasks('admin').map((t) => t.id), [1]);
+    assert.deepEqual(engine.tasks.listOpenTasks('ice:5511999992222').map((t) => t.id), [1]);
+
+    // Offline/sync task commands in Admin & ICE DMs are ignored immediately without executing, replying, or persisting.
+    const sentBeforeOffline = wa.sent.length;
+    for (const m of [
+      dmMsg(ADMIN1, '/t tarefa offline', clock.now() + 10_100, { offline: true }),
+      dmMsg(ICE, '/ok 1', clock.now() + 10_200, { offline: true }),
+    ]) {
+      assert.deepEqual(await engine.onMessage(m), { status: 'ignored', reason: 'offline_task_command' });
+    }
+    assert.equal(wa.sent.length, sentBeforeOffline);
     assert.deepEqual(engine.tasks.listOpenTasks('admin').map((t) => t.id), [1]);
     assert.deepEqual(engine.tasks.listOpenTasks('ice:5511999992222').map((t) => t.id), [1]);
 

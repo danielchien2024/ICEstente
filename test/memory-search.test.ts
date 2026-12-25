@@ -272,6 +272,8 @@ describe('memory, bilingual search & selective retrieval', () => {
         assert.ok(chatCols.has('admin_present'), 'missing additive chats.admin_present column');
         const reactionsTable = migrated.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='reactions'").get();
         assert.ok(reactionsTable, 'missing additive reactions table');
+        const taskCols = (migrated.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>).map((c) => c.name);
+        assert.deepEqual(taskCols, ['owner', 'id', 'chat_id', 'text', 'created_at'], 'missing additive tasks table');
         assert.deepEqual(migrated.prepare('PRAGMA foreign_key_check').all(), []);
       } finally { migrated.close(); }
     } finally {

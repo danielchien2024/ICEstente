@@ -962,9 +962,7 @@ export class SinoBridgeEngine {
       ? targets.map((m) => (m.id === triggerId ? { ...m, text: effectiveInstruction } : m))
       : targets;
     const openTasks =
-      privatePersonal && !msg.isForwarded
-        ? this.tasks.promptLines(this.tasks.ownerForDirect(msg.chatId, senderId))
-        : [];
+      privatePersonal && !msg.isForwarded && memoryScope ? this.tasks.promptLines(memoryScope) : [];
 
     // Generate response through centralized auth + budget boundary with bounded retries and truncation recovery.
     const estimatedInput =

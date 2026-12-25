@@ -73,23 +73,12 @@ export class TaskService {
     this.localClock = createLocalClock(deps.config.timeZone);
   }
 
-  /** Returns the task owner key (`admin` or `ice:<id>`) only for authorized Admin or ICE DMs. */
-  ownerForDirect(chatId: string, senderId: string): string | null {
-    if (this.auth.isIce({ jid: senderId }) && this.auth.isIce({ jid: chatId })) {
-      return this.auth.iceMemoryScope ?? null;
-    }
-    if (this.auth.isAdmin({ jid: senderId }) && this.auth.isAdmin({ jid: chatId })) {
-      return this.auth.adminMemoryScope ?? null;
-    }
-    return null;
-  }
-
   listOpenTasks(owner: string): StoredTask[] {
     return this.tasks.listOpenTasks(owner);
   }
 
-  promptLines(owner: string | null): string[] {
-    return owner ? formatTasksForPrompt(this.tasks.listOpenTasks(owner)) : [];
+  promptLines(owner: string): string[] {
+    return formatTasksForPrompt(this.tasks.listOpenTasks(owner));
   }
 
   /** Intercepts own non-forwarded text task commands in Admin/ICE DMs before message persistence. */
@@ -99,11 +88,12 @@ export class TaskService {
     now: number,
     onMatch: () => void,
   ): Promise<TaskCommandOutcome | null> {
-    if (msg.offline || msg.kind !== 'text' || msg.isForwarded) return null;
+    if (msg.kind !== 'text' || msg.isForwarded) return null;
     const owner = this.ownerForDirect(msg.chatId, senderId);
     if (!owner) return null;
     const cmd = parseTaskCommand(msg.text);
     if (!cmd) return null;
+    if (msg.offline) return { status: 'ignored', reason: 'offline_task_command' };
 
     const dedupKey = `${msg.chatId}:${msg.messageId}`;
     if (this.seenWaIds.has(dedupKey)) return { status: 'ignored', reason: 'duplicate' };
@@ -231,6 +221,16 @@ export class TaskService {
       this.log.warn('task.send_failed', { chatId, error: err instanceof Error ? err.message : String(err) });
       return { status: 'send_failed' };
     }
+  }
+
+  private ownerForDirect(chatId: string, senderId: string): string | null {
+    if (this.auth.isIce({ jid: senderId }) && this.auth.isIce({ jid: chatId })) {
+      return this.auth.iceMemoryScope ?? null;
+    }
+    if (this.auth.isAdmin({ jid: senderId }) && this.auth.isAdmin({ jid: chatId })) {
+      return this.auth.adminMemoryScope ?? null;
+    }
+    return null;
   }
 
   private defaultLang(owner: string): Lang {
