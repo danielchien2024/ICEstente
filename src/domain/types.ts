@@ -31,8 +31,6 @@ export interface MediaInfo {
   fileBytes?: number;
   /** Opaque, transport-specific pointer used for on-demand download (never raw file bytes). */
   mediaRef?: string;
-  /** Deterministic rejection at ingestion (no download performed). */
-  skipReason?: 'too_large' | 'unsupported_format';
 }
 
 export interface QuotedRef {

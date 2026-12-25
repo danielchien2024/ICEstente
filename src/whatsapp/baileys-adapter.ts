@@ -16,7 +16,7 @@ import makeWASocket, {
 import qrcode from 'qrcode-terminal';
 import type { ParticipantChange } from '../app/auth-service.ts';
 import type { Clock, GroupInfo, Logger, OutboundDocument, WhatsAppPort } from '../app/ports.ts';
-import { MediaTooLargeError, systemClock } from '../app/ports.ts';
+import { MediaTooLargeError, systemClock, toBufferView } from '../app/ports.ts';
 import type { Config } from '../config.ts';
 import { isGroupJid, normalizeJid, phoneFromJid } from '../domain/identity.ts';
 import type { BotIdentity } from '../domain/interaction.ts';
@@ -115,12 +115,6 @@ const SILENT_LOGGER: NonNullable<UserFacingSocketConfig['logger']> = {
   warn: noop,
   error: noop,
 };
-
-function toBufferView(bytes: Uint8Array): Buffer {
-  return Buffer.isBuffer(bytes)
-    ? bytes
-    : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-}
 
 async function readBoundedMedia(
   source: MediaDownloadResult,

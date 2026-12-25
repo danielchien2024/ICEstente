@@ -1,22 +1,25 @@
-# SinoBridge
+# ICEstente
 
-O **ICEstente** interpreta conversas em português brasileiro e chinês simplificado no WhatsApp. Traduz, explica nuances, transcreve áudios, lê imagens e documentos sob demanda, gera planilhas e documentos (`.xlsx`, `.csv` e `.docx`) sob pedido e acompanha decisões, prazos e relações de trabalho. O nome visível é configurável.
+O **ICEstente** interpreta conversas em português brasileiro e chinês simplificado no WhatsApp. Traduz, explica nuances, transcreve áudios, lê imagens e documentos sob demanda, gera planilhas e documentos (`.xlsx`, `.csv` e `.docx`) sob pedido, acompanha decisões, prazos e relações de trabalho, registra reações de feedback (`👍`/`👎`) e oferece tarefas (`/t`, `/ok`) e mensagens agendadas (`/s`, `/sx` e agendamento natural) nos DMs de Admin e ICE. O nome visível é configurável.
 
 ## Como usar
 
-Em um grupo autorizado, o assistente envia automaticamente uma apresentação curta em português apenas ao ser adicionado. Para interagir, mencione o assistente ou responda a uma mensagem dele. Uma menção isolada explica a mensagem citada ou a fala anterior relevante. Figurinhas são ignoradas.
+Em um grupo autorizado, o assistente envia automaticamente uma apresentação curta em português apenas ao ser adicionado. Para interagir, mencione o assistente ou responda a uma mensagem dele. Uma menção isolada explica ou traduz a mensagem citada ou a fala anterior relevante. Figurinhas são ignoradas.
 
 | Pedido | Exemplo no grupo |
 | --- | --- |
-| Explicar no contexto | `@ICEstente` (sozinho ou respondendo a uma mensagem/áudio) |
-| Traduzir direto | `Olá, como você está? @ICEstente t` ou `@ICEstente t` (respondendo ou sobre a última mensagem) |
-| Tirar dúvida / continuar | `@ICEstente qual foi o prazo confirmado?` ou responder a uma mensagem do assistente |
+| Explicar ou traduzir no contexto | `@ICEstente` (sozinho ou respondendo a uma mensagem/áudio/mídia) |
+| Pedir tradução, tirar dúvida ou continuar | `@ICEstente traduza para chinês`, `@ICEstente qual foi o prazo confirmado?` ou responder a uma mensagem do assistente |
 | Gerar planilha / documento | `@ICEstente gera uma planilha com os custos dos embarques` (`.xlsx`, `.csv` sob pedido ou `.docx`) |
 | Ver orientações de uso | `@ICEstente help` (sem custo de IA) |
 
-No privado, os autorizadores podem escrever, falar ou encaminhar mensagens sem menção. Use `<texto> t` ou `t` (citando ou sobre a anterior) para tradução direta. Um texto encaminhado sozinho pede tradução; uma sequência de encaminhamentos próximos recebe uma explicação conjunta.
+No privado, os autorizadores podem escrever, falar ou encaminhar mensagens sem menção. Um texto encaminhado sozinho pede tradução direta; uma sequência de encaminhamentos próximos recebe uma explicação conjunta. No DM de ICE, interações e avisos sem idioma definido por texto próprio usam chinês simplificado como padrão; nos demais autorizadores vale `DM_DEFAULT_LANG`.
 
-**Só ICE pode consultar outros grupos no privado.** Uma pergunta como “帮我看看 Deborah 说什么” pode recuperar falas de Deborah nos grupos autorizados em que ICE está presente. Se houver dúvida sobre a pessoa ou o assunto, mencione o assistente junto à mensagem no grupo correspondente. Cada grupo recebe respostas com o contexto do próprio grupo.
+**Consultas entre grupos, tarefas e agendamentos no privado:**
+- **ICE** (`ICE_ID`) consulta todos os grupos autorizados em que está presente (ex.: “帮我看看 Deborah 说什么”).
+- **Admin** (`ADMIN_NUMBERS`) unifica seus números/LIDs com memória pessoal compartilhada entre seus DMs e consulta grupos ativos com co-presença `Admin ∩ ICE`.
+- Nos DMs de Admin e ICE (com filas independentes por titular), `/t`, `/t <texto>` e `/ok <id...>` gerenciam tarefas abertas a 0 tokens (com lembrete útil às 09h e compactação às segundas), e `/s`, `/sx <id...>` ou pedidos naturais por texto/voz agendam envios futuros para o próprio DM ou grupos elegíveis (padrão às `09:00` da próxima abertura útil quando sem horário exato).
+- Cada grupo recebe respostas restritas ao contexto do próprio grupo. Reações `👍`/`👎` em mensagens do assistente são registradas passivamente sem gerar resposta.
 
 ## Preparação local
 
@@ -31,8 +34,8 @@ npm run typecheck
 Crie `.env` a partir de [`.env.example`](.env.example) somente na primeira instalação. O ambiente do processo tem precedência. Mantenha as credenciais fora do Git e do armazenamento sincronizado.
 
 - `AUTHORIZED_NUMBERS` aceita telefones com DDI ou LIDs separados por vírgulas. Confira os identificadores reconhecidos pelo WhatsApp. Uma lista vazia impede o atendimento e pode provocar saídas de grupos.
-- `ICE_ID` identifica uma única conta estável dessa lista. Vazio desativa a memória pessoal e as consultas entre grupos.
-- `GEMINI_API_KEY` habilita os recursos de IA. `MONTHLY_BUDGET_USD` define o teto mensal em dólares (padrão `100`; `0` registra gastos sem bloquear). `TIMEZONE` define o horário das mensagens e das notas. `DM_DEFAULT_LANG` define o idioma de referência no privado (`pt` ou `zh`).
+- `ICE_ID` identifica uma única conta estável dessa lista para memória pessoal, consultas entre grupos, tarefas e agendamentos de ICE. `ADMIN_NUMBERS` (opcional, subconjunto disjunto de `ICE_ID`) habilita a identidade unificada do Admin.
+- `GEMINI_API_KEY` habilita os recursos de IA. `MONTHLY_BUDGET_USD` define o teto mensal em dólares (padrão `100`; `0` registra gastos sem bloquear). `TIMEZONE` define o horário das mensagens, notas, lembretes e agendamentos. `DM_DEFAULT_LANG` define o idioma padrão no privado para autorizadores fora de ICE (`pt` ou `zh`).
 - `AUDIO_TRANSCRIPTION` aceita `eager` para transcrever ao receber, `lazy` sob demanda ou `off`. O limite padrão é 600 segundos. Imagens (`jpeg`, `png`, `webp` até 6 MB) e documentos (`.pdf`, `.xlsx`, `.docx`, `.csv`, `.txt` até 12 MB) são lidos sob demanda (0 download passivo na chegada), e arquivos `.xlsx`, `.csv` e `.docx` (até 1 MB) são gerados sob pedido no WhatsApp sem armazenar bytes binários no banco. `FORWARD_BATCH_WINDOW_MS` agrupa encaminhamentos por 2,5 segundos por padrão. Zero desativa o agrupamento temporal.
 
 ## Hospedagem contínua

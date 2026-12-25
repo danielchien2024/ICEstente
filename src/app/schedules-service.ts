@@ -14,19 +14,15 @@ import {
   type ScheduleTarget,
   type StoredSchedule,
 } from '../domain/schedules.ts';
-import { resolveTaskLang } from '../domain/tasks.ts';
+import { resolvePersonalLang } from '../domain/text.ts';
 import type { InboundMessage, Lang } from '../domain/types.ts';
 import { ScheduleStore } from '../memory/schedules-store.ts';
 import type { Store } from '../memory/store.ts';
 import type { AuthService } from './auth-service.ts';
+import { DirectCommandRunner, type DirectCommandContext, type DirectCommandOutcome } from './direct-command.ts';
 import type { Clock, Logger, WhatsAppPort } from './ports.ts';
 
-const SCHEDULE_MAX_AGE_MS = 10 * 60_000;
-const MAX_SEEN_WA_IDS = 200;
-
-export type ScheduleCommandOutcome =
-  | { status: 'schedule_replied'; responseWaId: string }
-  | { status: 'ignored'; reason: string };
+export type ScheduleCommandOutcome = DirectCommandOutcome<'schedule_replied'>;
 
 type TargetAccessState = 'authorized' | 'revoked' | 'defer';
 
@@ -58,28 +54,25 @@ export class ScheduleService {
   private readonly store: Store;
   private readonly schedules: ScheduleStore;
   private readonly auth: AuthService;
-  private readonly wa: WhatsAppPort;
   private readonly config: Config;
   private readonly clock: Clock;
   private readonly log: Logger;
   private readonly isStopping: () => boolean;
-  private readonly enqueueChatTask: ScheduleServiceDeps['enqueueChatTask'];
   private readonly sendAndStore: SendAndStore;
+  private readonly direct: DirectCommandRunner;
   private readonly localClock: LocalClock;
-  private readonly seenWaIds = new Set<string>();
   private dispatchRun: Promise<void> | null = null;
 
   constructor(deps: ScheduleServiceDeps) {
     this.store = deps.store;
     this.schedules = new ScheduleStore(deps.store.db);
     this.auth = deps.auth;
-    this.wa = deps.wa;
     this.config = deps.config;
     this.clock = deps.clock;
     this.log = deps.log;
     this.isStopping = deps.isStopping;
-    this.enqueueChatTask = deps.enqueueChatTask;
     this.sendAndStore = deps.sendAndStore;
+    this.direct = new DirectCommandRunner(deps, 'schedule');
     this.localClock = createLocalClock(deps.config.timeZone);
   }
 
@@ -88,32 +81,22 @@ export class ScheduleService {
   }
 
   /** Intercepts own non-forwarded text `/s` and `/sx` commands in Admin/ICE DMs before message persistence. */
-  async tryHandleDirectMessage(
+  tryHandleDirectMessage(
     msg: InboundMessage,
     senderId: string,
     now: number,
     onMatch: () => void,
   ): Promise<ScheduleCommandOutcome | null> {
-    if (msg.kind !== 'text' || msg.isForwarded) return null;
-    const owner = this.ownerForDirect(msg.chatId, senderId);
-    if (!owner) return null;
-    const cmd = parseScheduleCommand(msg.text);
-    if (!cmd) return null;
-    if (msg.offline) return { status: 'ignored', reason: 'offline_schedule_command' };
-
-    const dedupKey = `${msg.chatId}:${msg.messageId}`;
-    if (this.seenWaIds.has(dedupKey)) return { status: 'ignored', reason: 'duplicate' };
-    if (this.seenWaIds.size >= MAX_SEEN_WA_IDS) {
-      const oldest = this.seenWaIds.values().next().value;
-      if (oldest !== undefined) this.seenWaIds.delete(oldest);
-    }
-    this.seenWaIds.add(dedupKey);
-
-    if (now - msg.timestamp > SCHEDULE_MAX_AGE_MS) return { status: 'ignored', reason: 'stale_message' };
-    onMatch();
-    return this.enqueueChatTask(msg.chatId, () =>
-      this.executeCommand({ owner, chatId: msg.chatId, senderId, replyToWaId: msg.messageId, cmd }),
-    );
+    return this.direct.tryHandle({
+      msg,
+      senderId,
+      now,
+      onMatch,
+      parse: parseScheduleCommand,
+      offlineReason: 'offline_schedule_command',
+      replyStatus: 'schedule_replied',
+      execute: (ctx) => this.executeCommand(ctx),
+    });
   }
 
   /** Validates and stores a schedule produced by the main respond turn, returning the row and confirmation text. */
@@ -177,30 +160,18 @@ export class ScheduleService {
     return run;
   }
 
-  private async executeCommand(input: {
-    owner: string;
-    chatId: string;
-    senderId: string;
-    replyToWaId: string;
-    cmd: ScheduleCommand;
-  }): Promise<ScheduleCommandOutcome> {
-    const { owner, chatId, senderId, replyToWaId, cmd } = input;
-    if (!(await this.isOwnerDirectAuthorized(owner, chatId))) {
-      return { status: 'ignored', reason: this.auth.isConnected() ? 'unauthorized_dm' : 'disconnected' };
-    }
-
+  private executeCommand({ owner, chatId, senderId, cmd, defaultLang }: DirectCommandContext<ScheduleCommand>): string {
     const profile = this.store.getProfile(senderId);
-    const defaultLang = this.defaultLang(owner);
-    let replyText: string;
 
     if (cmd.kind === 'list') {
       const pending = this.schedules.listPending(owner);
-      const lang = resolveTaskLang({
+      const lang = resolvePersonalLang({
         profile,
         fallbackText: pending.map((s) => s.text).join(' '),
         defaultLang,
       });
-      replyText = formatScheduleList(
+      this.log.info('schedule.listed', { owner, chatId, count: pending.length });
+      return formatScheduleList(
         pending.map((s) => {
           const chat = this.store.getChat(s.targetChatId);
           const type = chat?.type ?? (isGroupJid(s.targetChatId) ? 'group' : 'direct');
@@ -213,21 +184,15 @@ export class ScheduleService {
         }),
         lang,
       );
-      this.log.info('schedule.listed', { owner, chatId, count: pending.length });
-    } else if (cmd.ids.length === 0) {
-      replyText = formatScheduleInvalidId(resolveTaskLang({ profile, defaultLang }));
-      this.log.info('schedule.cancel_rejected', { owner, chatId, reason: 'invalid_id' });
-    } else {
-      const { deleted, missing } = this.schedules.deleteByIds(owner, cmd.ids);
-      replyText = formatSchedulesCancelled(deleted, missing, resolveTaskLang({ profile, defaultLang }));
-      if (deleted.length > 0) this.log.info('schedule.cancelled', { owner, chatId, scheduleIds: deleted, missingIds: missing });
-      else this.log.info('schedule.cancel_rejected', { owner, chatId, scheduleIds: missing, reason: 'not_found' });
     }
-
-    const sent = await this.sendDirect(chatId, replyText, replyToWaId);
-    return sent.status === 'sent'
-      ? { status: 'schedule_replied', responseWaId: sent.waId }
-      : { status: 'ignored', reason: 'send_failed' };
+    if (cmd.ids.length === 0) {
+      this.log.info('schedule.cancel_rejected', { owner, chatId, reason: 'invalid_id' });
+      return formatScheduleInvalidId(resolvePersonalLang({ profile, defaultLang }));
+    }
+    const { deleted, missing } = this.schedules.deleteByIds(owner, cmd.ids);
+    if (deleted.length > 0) this.log.info('schedule.cancelled', { owner, chatId, scheduleIds: deleted, missingIds: missing });
+    else this.log.info('schedule.cancel_rejected', { owner, chatId, scheduleIds: missing, reason: 'not_found' });
+    return formatSchedulesCancelled(deleted, missing, resolvePersonalLang({ profile, defaultLang }));
   }
 
   private async runDueAndCompact(): Promise<void> {
@@ -271,7 +236,7 @@ export class ScheduleService {
     if (this.isStopping() || !this.auth.isConnected()) return;
     const local = this.localClock.parts(this.clock.now());
     if (local.weekday !== 'Mon' || local.hour < 9) return;
-    for (const owner of [this.auth.adminMemoryScope, this.auth.iceMemoryScope].filter((s): s is string => Boolean(s))) {
+    for (const owner of this.auth.personalScopes()) {
       if (deferredOwners.has(owner)) continue;
       const kvKey = `schedule_compact_date:${owner}`;
       if (this.store.getKv(kvKey) === local.date) continue;
@@ -282,18 +247,12 @@ export class ScheduleService {
 
   private async checkTargetAccess(owner: string, targetChatId: string): Promise<TargetAccessState> {
     if (!this.auth.isConnected()) return 'defer';
-    const isAdminOwner = owner === this.auth.adminMemoryScope;
-    const isIceOwner = owner === this.auth.iceMemoryScope;
-
     if (!isGroupJid(targetChatId)) {
-      const matchesOwner =
-        (isAdminOwner && this.auth.isAdmin({ jid: targetChatId })) ||
-        (isIceOwner && this.auth.isIce({ jid: targetChatId }));
-      const chat = this.store.getChat(targetChatId);
-      const ok = matchesOwner && chat?.status === 'active' && this.auth.checkDirectSender({ jid: targetChatId }).authorized;
-      return ok ? 'authorized' : 'revoked';
+      return (await this.auth.isPersonalDirectAuthorized(owner, targetChatId)) ? 'authorized' : 'revoked';
     }
 
+    const isAdminOwner = owner === this.auth.adminMemoryScope;
+    const isIceOwner = owner === this.auth.iceMemoryScope;
     if (!this.config.iceId || (!isAdminOwner && !isIceOwner)) return 'revoked';
     const existing = this.store.getChat(targetChatId);
     if (!existing || existing.status === 'left' || existing.status === 'unauthorized') return 'revoked';
@@ -306,41 +265,5 @@ export class ScheduleService {
     const hasIce = this.store.hasIcePresence(targetChatId, this.config.iceId);
     if (isIceOwner) return hasIce ? 'authorized' : 'revoked';
     return hasIce && this.store.hasAdminPresence(targetChatId) ? 'authorized' : 'revoked';
-  }
-
-  private async sendDirect(
-    chatId: string,
-    text: string,
-    replyToWaId?: string,
-  ): Promise<{ status: 'sent'; waId: string } | { status: 'send_failed' }> {
-    try {
-      const sent = await this.wa.sendMessage(chatId, text, replyToWaId ? { replyToWaId } : undefined);
-      return { status: 'sent', waId: sent.waId };
-    } catch (err) {
-      this.log.warn('schedule.send_failed', { chatId, error: err instanceof Error ? err.message : String(err) });
-      return { status: 'send_failed' };
-    }
-  }
-
-  private ownerForDirect(chatId: string, senderId: string): string | null {
-    if (this.auth.isIce({ jid: senderId }) && this.auth.isIce({ jid: chatId })) {
-      return this.auth.iceMemoryScope ?? null;
-    }
-    if (this.auth.isAdmin({ jid: senderId }) && this.auth.isAdmin({ jid: chatId })) {
-      return this.auth.adminMemoryScope ?? null;
-    }
-    return null;
-  }
-
-  private defaultLang(owner: string): Lang {
-    return owner === this.auth.iceMemoryScope ? 'zh' : this.config.dmLang;
-  }
-
-  private async isOwnerDirectAuthorized(owner: string, chatId: string): Promise<boolean> {
-    const matchesOwner =
-      owner === this.auth.adminMemoryScope
-        ? this.auth.isAdmin({ jid: chatId })
-        : owner === this.auth.iceMemoryScope && this.auth.isIce({ jid: chatId });
-    return matchesOwner && (await this.auth.isChatAuthorized(chatId));
   }
 }

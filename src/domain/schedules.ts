@@ -1,4 +1,5 @@
 import { isWeekday, nextBusinessOpening, type LocalClock } from './local-clock.ts';
+import { parseHashIdList } from './text.ts';
 import type { ChatType, Lang } from './types.ts';
 
 export type ScheduleCommand =
@@ -34,18 +35,7 @@ export function parseScheduleCommand(raw: string | null | undefined): ScheduleCo
   if (/^\/s$/i.test(text)) return { kind: 'list' };
 
   const cancelMatch = /^\/sx(?:\s+([\s\S]*))?$/i.exec(text);
-  if (!cancelMatch) return null;
-
-  const arg = (cancelMatch[1] ?? '').trim();
-  const tokens = arg ? arg.split(/[\s,]+/).filter(Boolean) : [];
-  const ids: number[] = [];
-  for (const token of tokens) {
-    const m = /^#?([1-9]\d*)$/.exec(token);
-    const id = m ? Number(m[1]) : NaN;
-    if (!Number.isSafeInteger(id)) return { kind: 'cancel', ids: [] };
-    if (!ids.includes(id)) ids.push(id);
-  }
-  return { kind: 'cancel', ids };
+  return cancelMatch ? { kind: 'cancel', ids: parseHashIdList(cancelMatch[1] ?? '') } : null;
 }
 
 /** Parses the optional `schedule` object returned by Gemini's structured respond JSON. */

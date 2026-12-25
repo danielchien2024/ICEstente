@@ -12,9 +12,9 @@ import {
   mediaExtractSummary,
   resolveMediaSpec,
 } from '../domain/media.ts';
+import { createLocalClock, type LocalClock } from '../domain/local-clock.ts';
 import { estimateTokens } from '../domain/text.ts';
 import type { InboundMessage, MediaStatus, StoredMessage, TranscriptStatus } from '../domain/types.ts';
-import { messageTimeFormatter } from '../ai/prompts.ts';
 import type { Store } from '../memory/store.ts';
 import { callPaid, type PaidWork } from './paid-call.ts';
 import { MediaTooLargeError, type Clock, type LlmPort, type Logger, type MediaSelectionCandidate, type WhatsAppPort } from './ports.ts';
@@ -81,9 +81,6 @@ export function initialMediaMeta(msg: InboundMessage, transcriptStatus: Transcri
   if (!info) return { mediaRef: null, mediaMime: null, mediaName: null, mediaBytes: null, mediaStatus: 'skipped' };
   const fileName = info.fileName?.trim() || null;
   const fileBytes = info.fileBytes ?? null;
-  if (info.skipReason) {
-    return { mediaRef: null, mediaMime: info.mimeType || null, mediaName: fileName, mediaBytes: fileBytes, mediaStatus: 'skipped' };
-  }
   const decision = classifyMediaAttachment(msg.kind, info.mimeType, fileName, fileBytes);
   if (!decision.supported) {
     return { mediaRef: null, mediaMime: decision.mimeType || null, mediaName: fileName, mediaBytes: fileBytes, mediaStatus: 'skipped' };
@@ -161,9 +158,9 @@ export class MediaExtractor {
   private readonly wa: WhatsAppPort;
   private readonly llm: LlmPort;
   private readonly budget: BudgetLedger;
-  private readonly config: Config;
   private readonly clock: Clock;
   private readonly log: Logger;
+  private readonly localClock: LocalClock;
   private readonly inFlight = new Map<number, Promise<ExtractAttemptResult>>();
   private readonly byHash = new Map<string, Promise<ExtractAttemptResult>>();
   private activeSlot = false;
@@ -182,9 +179,9 @@ export class MediaExtractor {
     this.wa = deps.wa;
     this.llm = deps.llm;
     this.budget = deps.budget;
-    this.config = deps.config;
     this.clock = deps.clock;
     this.log = deps.log;
+    this.localClock = createLocalClock(deps.config.timeZone);
   }
 
   /** Waits for any running extractions to finish (used during graceful shutdown). */
@@ -355,12 +352,11 @@ export class MediaExtractor {
     if (candidates.length === 0) return { status: 'ok', updatedMessages: [], extractedIds: [] };
 
     const candidateIds = candidates.map((c) => c.id);
-    const formatter = messageTimeFormatter(this.config.timeZone);
     const selectionCandidates: MediaSelectionCandidate[] = candidates.map((m) => {
       const group = input.groupNames[m.chatId];
       return {
         id: m.id,
-        date: formatter.format(m.timestamp),
+        date: this.localClock.formatDateTime(m.timestamp),
         ...(group ? { chatName: group } : {}),
         sender: input.formatSender(m),
         kind: m.kind as 'image' | 'document',

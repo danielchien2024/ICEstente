@@ -80,32 +80,23 @@ describe('domain/interaction', () => {
     assert.equal(classifyInteraction(msg({ text: '@ICEstente preciso de help' }), { bot: icestente, chatType: 'group' }).type, 'request');
   });
 
-  it('handles suffix `t` translation and continuation replies in groups without false positives', () => {
+  it('treats former group `t` shortcuts as ordinary mentions and handles continuation replies', () => {
     const icestente: BotIdentity = { ids: bot.ids, name: 'ICEstente' };
     assert.deepEqual(
       classifyInteraction(msg({ text: '@ICEstente t', quoted: { messageId: 'q2' } }), { bot: icestente, chatType: 'group' }),
-      { type: 'request', intent: 'translate', instruction: '', target: { kind: 'quoted', waId: 'q2' } },
+      { type: 'request', intent: 'ask', instruction: 't', target: { kind: 'quoted', waId: 'q2' } },
     );
     assert.deepEqual(
       classifyInteraction(msg({ text: '@5511900000000 T', mentions: ['5511900000000@s.whatsapp.net'] }), { bot: icestente, chatType: 'group' }),
-      { type: 'request', intent: 'translate', instruction: '', target: { kind: 'previous' } },
+      { type: 'request', intent: 'ask', instruction: 'T', target: { kind: 'none' } },
     );
     assert.deepEqual(
       classifyInteraction(msg({ text: 'ola como vc esta @ICEstente t' }), { bot: icestente, chatType: 'group' }),
-      { type: 'request', intent: 'translate', instruction: 'ola como vc esta', target: { kind: 'self' } },
+      { type: 'request', intent: 'ask', instruction: 'ola como vc esta t', target: { kind: 'none' } },
     );
     assert.deepEqual(
       classifyInteraction(msg({ text: '明天开会@ICEstente t' }), { bot: icestente, chatType: 'group' }),
-      { type: 'request', intent: 'translate', instruction: '明天开会', target: { kind: 'self' } },
-    );
-    // Words ending in `t` or questions with words between @mention and `t` stay `ask`.
-    assert.deepEqual(
-      classifyInteraction(msg({ text: '@ICEstente qual a letra t' }), { bot: icestente, chatType: 'group' }),
-      { type: 'request', intent: 'ask', instruction: 'qual a letra t', target: { kind: 'none' } },
-    );
-    assert.deepEqual(
-      classifyInteraction(msg({ text: '@ICEstente what' }), { bot: icestente, chatType: 'group' }),
-      { type: 'request', intent: 'ask', instruction: 'what', target: { kind: 'none' } },
+      { type: 'request', intent: 'ask', instruction: '明天开会 t', target: { kind: 'none' } },
     );
     assert.deepEqual(
       classifyInteraction(msg({ text: 'e qual foi o valor?', quoted: { messageId: 'b1', sender: { jid: '999000111@lid' } } }), {
@@ -163,12 +154,10 @@ describe('domain/interaction', () => {
     );
   });
 
-  it('resolves default response language simply (opposite for group translate/lone mention, requester/instruction for questions, dmLang for DM)', () => {
-    // Group bare @mention or suffix `t` flips to the opposite of target language (pt ⇄ zh).
+  it('resolves default response language simply (opposite for group lone mention & DM forwards, requester/instruction for questions, dmLang fallback)', () => {
+    // Group bare @mention flips to the opposite of target language (pt ⇄ zh).
     assert.equal(resolveResponseLang({ intent: 'explain', instruction: '', chatType: 'group', dmLang: 'zh', requesterProfile: { pt: 0, zh: 10 }, targetLang: 'zh' }), 'pt');
     assert.equal(resolveResponseLang({ intent: 'explain', instruction: '', chatType: 'group', dmLang: 'pt', requesterProfile: { pt: 10, zh: 0 }, targetLang: 'pt' }), 'zh');
-    assert.equal(resolveResponseLang({ intent: 'translate', instruction: '', chatType: 'group', dmLang: 'pt', requesterProfile: { pt: 10, zh: 0 }, targetLang: 'pt' }), 'zh');
-    assert.equal(resolveResponseLang({ intent: 'translate', instruction: '明天开会', chatType: 'group', dmLang: 'zh', requesterProfile: { pt: 0, zh: 10 }, targetLang: 'zh' }), 'pt');
 
     // Questions / natural-language instructions default to instruction language or requester's predominant language.
     assert.equal(resolveResponseLang({ intent: 'ask', instruction: 'o que ele falou em chinês?', chatType: 'group', dmLang: 'zh', requesterProfile: { pt: 10, zh: 0 }, targetLang: 'zh' }), 'pt');
@@ -178,5 +167,6 @@ describe('domain/interaction', () => {
     // Direct chats default to dmLang (or instruction language when written natively; forwarded text flips).
     assert.equal(resolveResponseLang({ intent: 'explain', instruction: '', chatType: 'direct', dmLang: 'zh', requesterProfile: { pt: 10, zh: 0 }, targetLang: 'pt' }), 'zh');
     assert.equal(resolveResponseLang({ intent: 'translate', instruction: '', chatType: 'direct', dmLang: 'pt', requesterProfile: { pt: 10, zh: 0 }, targetLang: 'pt' }), 'zh');
+    assert.equal(resolveResponseLang({ intent: 'translate', instruction: '', chatType: 'direct', dmLang: 'zh', requesterProfile: { pt: 0, zh: 10 }, targetLang: 'zh' }), 'pt');
   });
 });

@@ -92,7 +92,7 @@ describe('memory, bilingual search & selective retrieval', () => {
     assert.deepEqual(store.search('g1@g.us', q4, 10).map((m) => m.id), [mSupplier.id]);
   });
 
-  it('retrieves cross-language context via expandedTerms within token budget with traceability', () => {
+  it('retrieves older FTS matches within token budget in chronological order with traceability', () => {
     const db = openDatabase(':memory:');
     const store = new Store(db);
     store.ensureChat('g1@g.us', 'group', 'G1', 1000);
@@ -119,7 +119,7 @@ describe('memory, bilingual search & selective retrieval', () => {
     const trigger = store.insertMessage(
       {
         chatId: 'g1@g.us', waId: 'trig', senderId: 'u1', senderName: 'João', timestamp: 9000, kind: 'text',
-        text: '@SinoBridge o que falaram sobre o contrato?', lang: 'pt', quotedWaId: null, quotedText: null, isBot: false,
+        text: '@ICEstente 合同什么时候发货？', lang: 'zh', quotedWaId: null, quotedText: null, isBot: false,
         isForwarded: false, audioSeconds: null, mediaRef: null, transcriptStatus: 'none',
       },
       9000,
@@ -131,12 +131,11 @@ describe('memory, bilingual search & selective retrieval', () => {
       {
         triggerMessage: store.getMessage(trigger.id)!,
         intent: 'ask',
-        terms: extractTerms('o que falaram sobre o contrato?'),
-        expandedTerms: ['合同', '发货'],
+        terms: extractTerms('合同什么时候发货？'),
       },
     );
 
-    assert.ok(ctx.sourceIds.includes(mOld.id), 'should recover Chinese message from Portuguese question via expandedTerms');
+    assert.ok(ctx.sourceIds.includes(mOld.id), 'should recover older matching Chinese message via FTS');
     assert.ok(ctx.estimatedTokens <= 500);
     // Chronological order guaranteed.
     for (let i = 1; i < ctx.messages.length; i++) {

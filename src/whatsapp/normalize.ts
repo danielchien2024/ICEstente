@@ -16,7 +16,6 @@ import {
   type WAMessageKey,
 } from 'baileys';
 import { isGroupJid, isLidJid, normalizeJid, phoneFromJid } from '../domain/identity.ts';
-import { classifyMediaAttachment } from '../domain/media.ts';
 import type { AudioInfo, InboundCall, InboundMessage, InboundReaction, MediaInfo, MessageKind, PersonRef, QuotedRef } from '../domain/types.ts';
 
 const IGNORED_CONTENT_TYPES = new Set<string>([
@@ -219,18 +218,16 @@ function buildMediaInfo(
   attachment: { mimetype?: string | null; fileLength?: unknown; fileName?: string | null },
   mediaRefOverride?: string,
 ): MediaInfo {
+  const mimeType = attachment.mimetype?.split(';')[0]?.trim().toLowerCase() ?? '';
   const fileName = kind === 'document' ? attachment.fileName?.trim() || undefined : undefined;
   const fileBytes = toFileBytes(attachment.fileLength);
-  const decision = classifyMediaAttachment(kind, attachment.mimetype, fileName, fileBytes);
-  const base = {
+  const ref = mediaRefOverride ?? serializeMediaRef(raw);
+  return {
+    mimeType,
     ...(fileName ? { fileName } : {}),
     ...(fileBytes !== undefined ? { fileBytes } : {}),
+    ...(ref ? { mediaRef: ref } : {}),
   };
-  if (!decision.supported) {
-    return { mimeType: decision.mimeType, ...base, skipReason: decision.reason };
-  }
-  const ref = mediaRefOverride ?? serializeMediaRef(raw);
-  return { mimeType: decision.spec.mimeType, ...base, ...(ref ? { mediaRef: ref } : {}) };
 }
 
 /**

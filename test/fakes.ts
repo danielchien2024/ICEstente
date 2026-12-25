@@ -7,8 +7,6 @@ import {
   type ExtractMediaInput,
   type ExtractMediaOutput,
   type MemoryNote,
-  type ExpandQueryInput,
-  type ExpandQueryOutput,
   type GroupInfo,
   type LlmPort,
   type Logger,
@@ -151,7 +149,6 @@ export class FakeLlm implements LlmPort {
     this.consolidateCalls.push(input);
     return this.onConsolidate(input);
   }
-  readonly expandCalls: ExpandQueryInput[] = [];
   readonly extractMediaCalls: ExtractMediaInput[] = [];
   readonly selectMediaCalls: SelectMediaInput[] = [];
   readonly respondCalls: RespondInput[] = [];
@@ -170,11 +167,6 @@ export class FakeLlm implements LlmPort {
   onSelectMedia: (input: SelectMediaInput) => Promise<SelectMediaOutput> = async () => ({
     selectedIds: [],
     usage: { inputTokens: 200, outputTokens: 20 },
-  });
-
-  onExpand: (input: ExpandQueryInput) => Promise<ExpandQueryOutput> = async () => ({
-    terms: [],
-    usage: { inputTokens: 100, outputTokens: 20 },
   });
 
   onRespond: (input: RespondInput) => Promise<RespondOutput> = async (input) => ({
@@ -196,11 +188,6 @@ export class FakeLlm implements LlmPort {
   async selectMedia(input: SelectMediaInput): Promise<SelectMediaOutput> {
     this.selectMediaCalls.push(input);
     return this.onSelectMedia(input);
-  }
-
-  async expandQuery(input: ExpandQueryInput): Promise<ExpandQueryOutput> {
-    this.expandCalls.push(input);
-    return this.onExpand(input);
   }
 
   async respond(input: RespondInput): Promise<RespondOutput> {

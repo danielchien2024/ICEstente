@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { detectLang, estimateTokens, fold, truncate } from '../src/domain/text.ts';
+import { detectLang, estimateTokens, fold, parseHashIdList, resolvePersonalLang, sliceUtf16Safe, truncate } from '../src/domain/text.ts';
 
 const PT_PHRASES: readonly string[] = [
   'Bom dia pessoal, tudo bem?',
@@ -136,11 +136,19 @@ describe('domain/text', () => {
     }
   });
 
-  it('estimates tokens, folds diacritics, and truncates safely', () => {
+  it('estimates tokens, folds diacritics, truncates UTF-16 safely, parses #ID lists, and resolves personal language', () => {
     assert.ok(estimateTokens('合同明天签') >= 5);
     assert.ok(estimateTokens('olá mundo') >= 2);
     assert.equal(fold('Tradução e Reuniões'), 'traducao e reunioes');
+    assert.equal(sliceUtf16Safe('ab😀cd', 3), 'ab');
     assert.equal(truncate('abcdef', 4), 'abc…');
     assert.equal(truncate('abc', 4), 'abc');
+    assert.deepEqual(parseHashIdList('#2, 1 #2 3'), [2, 1, 3]);
+    assert.deepEqual(parseHashIdList('1 abc'), []);
+    assert.deepEqual(parseHashIdList(''), []);
+    assert.equal(resolvePersonalLang({ text: '中文任务', profile: { pt: 5, zh: 0 }, defaultLang: 'pt' }), 'zh');
+    assert.equal(resolvePersonalLang({ profile: { pt: 3, zh: 1 }, defaultLang: 'zh' }), 'pt');
+    assert.equal(resolvePersonalLang({ profile: null, fallbackText: '确认报价', defaultLang: 'pt' }), 'zh');
+    assert.equal(resolvePersonalLang({ profile: null, defaultLang: 'zh' }), 'zh');
   });
 });

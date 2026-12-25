@@ -6,6 +6,7 @@ import { Readable } from 'node:stream';
 import { describe, it } from 'node:test';
 import { DisconnectReason, type BaileysEventMap, type GroupMetadata, type WAMessage } from 'baileys';
 import { SinoBridgeEngine } from '../src/app/engine.ts';
+import { initialMediaMeta } from '../src/app/media-extractor.ts';
 import { LlmError } from '../src/app/ports.ts';
 import { BudgetLedger } from '../src/budget/ledger.ts';
 import { MAX_DOCUMENT_BYTES, MAX_IMAGE_BYTES } from '../src/domain/media.ts';
@@ -332,10 +333,11 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
       messageTimestamp: 1765280021,
       message: { imageMessage: { mimetype: 'image/png', fileLength: 7 * 1024 * 1024, directPath: '/v/big' } },
     } as unknown as WAMessage);
-    assert.equal(bigImg?.media?.skipReason, 'too_large');
-    assert.equal(bigImg?.media?.mediaRef, undefined);
+    const bigImgMeta = initialMediaMeta(bigImg!, 'none');
+    assert.equal(bigImgMeta.mediaStatus, 'skipped');
+    assert.equal(bigImgMeta.mediaRef, null);
 
-    // Document .xlsx / .docx with generic application/octet-stream normalizes MIME from fileName; > 12 MB or .zip rejected.
+    // Document .xlsx with generic application/octet-stream normalizes MIME once on arrival; > 12 MB or .zip rejected.
     const xlsxDoc = normalizeMessage({
       key: { remoteJid: '1203630100@g.us', id: 'doc_xlsx', participant: '8613800138000@s.whatsapp.net' },
       messageTimestamp: 1765280022,
@@ -349,17 +351,20 @@ describe('Phase 3 WhatsApp (Baileys v7 offline)', () => {
         },
       },
     } as unknown as WAMessage);
-    assert.equal(xlsxDoc?.media?.mimeType, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    assert.equal(xlsxDoc?.media?.fileName, 'Custos_Dezembro.xlsx');
-    assert.ok(xlsxDoc?.media?.mediaRef);
+    const xlsxMeta = initialMediaMeta(xlsxDoc!, 'none');
+    assert.equal(xlsxMeta.mediaMime, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    assert.equal(xlsxMeta.mediaName, 'Custos_Dezembro.xlsx');
+    assert.equal(xlsxMeta.mediaStatus, 'none');
+    assert.ok(xlsxMeta.mediaRef);
 
     const zipDoc = normalizeMessage({
       key: { remoteJid: '1203630100@g.us', id: 'doc_zip', participant: '8613800138000@s.whatsapp.net' },
       messageTimestamp: 1765280023,
       message: { documentMessage: { mimetype: 'application/zip', fileName: 'backup.zip', fileLength: 1000 } },
     } as unknown as WAMessage);
-    assert.equal(zipDoc?.media?.skipReason, 'unsupported_format');
-    assert.equal(zipDoc?.media?.mediaRef, undefined);
+    const zipMeta = initialMediaMeta(zipDoc!, 'none');
+    assert.equal(zipMeta.mediaStatus, 'skipped');
+    assert.equal(zipMeta.mediaRef, null);
 
     // Identity helpers & participants
     assert.equal(buildPersonRef('111@lid', '5511999991111@s.whatsapp.net').phone, '5511999991111');

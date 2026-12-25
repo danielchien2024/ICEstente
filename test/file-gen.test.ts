@@ -125,98 +125,54 @@ function dmIceMsg(id: string, overrides: Partial<InboundMessage>): InboundMessag
 }
 
 describe('Stage 2 on-demand file generation (offline)', () => {
-  it('detects PT/ZH/EN file creation requests deterministically without triggering on ordinary reading questions', () => {
+  it('activates file generation cleanly on file/format keywords or focused documents while staying off for ordinary chat', () => {
     assert.equal(FILE_GEN_MAX_OUTPUT_TOKENS, 16_384);
 
-    const positives = [
+    for (const q of [
       'gera uma planilha com os custos dos embarques',
       'exporta essa tabela em csv',
       'cria um documento word com o resumo',
       'faz um relatório em pdf',
-      'por favor, planilha de preços dos containers',
-      'quero uma planilha com os custos',
-      'me manda um relatório do embarque',
       'me manda o arquivo',
-      'me manda a planilha de custos',
-      'manda pra mim o documento',
       'quero isso em excel',
-      'preciso em pdf',
       '帮我做一个Excel表格汇总运费',
-      '帮我一份表格',
-      '发给我一份表格',
-      '发给我这个文档',
-      '把表格发给我',
       '生成一份装箱单',
-      '导出',
       '导出成CSV',
-      '整理成Word文档发给我',
       '做成PDF报告',
       'create a spreadsheet with the shipment costs',
-      'export the table as csv',
       'generate an invoice and packing list',
-      'draft a report document for the client',
-      'send as a file',
-      'send me a spreadsheet',
-      'send me the spreadsheet',
-      'please, a packing list for order 14',
-      'put this into a spreadsheet',
-      'build a sheet of SKUs',
-    ];
-    for (const q of positives) {
+      'draft a report for the client',
+    ]) {
       assert.equal(detectFileGenerationIntent(q).active, true, `expected active for "${q}"`);
     }
 
-    const negatives = [
+    for (const q of [
+      '',
+      '   ',
       'qual o prazo confirmado?',
       'resuma o que o Wei falou ontem',
-      'o que diz a fatura da Ana?',
-      'qual o preco na planilha da alfandega?',
-      'o que diz o pdf do contrato?',
       'confere a cláusula 3',
       'DEBORAH 说什么',
-      'quero saber o total na planilha que a Ana mandou',
-      'preciso conferir o pdf do contrato',
-      'give me the price from the invoice',
-      'what did Ana put in the spreadsheet?',
-      'did Wei send the packing list yet?',
-      'pode enviar o arquivo que o fornecedor mandou?',
-      '他发了一份文件说了什么？',
-      '他把文件发给我了，里面写什么？',
       'vamos exportar os contêineres na sexta',
       'when do we export the next batch to Santos?',
-      'pdf do contrato chegou errado, avisa o Wei',
-      'documento da alfândega está sem assinatura',
-      'arquivo anexado está corrompido',
-      'invoice 14 veio com valor errado',
-      'planilha da alfândega tem erro na linha 3',
-      '文件里写的交期是周五',
       '发给我中文版',
       'me manda em português',
       'corrige a cláusula 3',
-    ];
-    for (const q of negatives) {
+    ]) {
       assert.equal(detectFileGenerationIntent(q).active, false, `unexpected active for "${q}"`);
     }
 
-    // With document in focus: natural language-version/translation requests activate; pinpoint questions stay false.
-    for (const q of ['发给我中文版', '给我葡语版', 'me manda em português', 'versão em chinês', 'me manda traduzido', 'traduz completo', 'send me the Portuguese version']) {
+    // With a document in focus, any non-empty instruction activates allowFile (Gemini returns file: null for pinpoint Q&A).
+    for (const q of ['发给我中文版', 'me manda em português', 'corrige a cláusula 3', 'adiciona coluna de imposto']) {
       assert.equal(detectFileGenerationIntent(q, { hasDocument: true }).active, true, `expected active with doc in focus for "${q}"`);
     }
-    for (const q of ['qual o prazo na cláusula 3?', '第3条写了什么？', 'traduz a cláusula 3']) {
-      assert.equal(detectFileGenerationIntent(q, { hasDocument: true }).active, false, `unexpected active with doc in focus for "${q}"`);
-    }
-
-    // Replying to bot-generated document: revision/adjustment requests activate; reading questions stay false.
-    for (const q of ['corrige a cláusula 3', 'adiciona coluna de imposto', '改一下第3条', 'update the total']) {
-      assert.equal(detectFileGenerationIntent(q, { replyToBotDocument: true }).active, true, `expected active on bot doc revision for "${q}"`);
-    }
-    for (const q of ['Qual era o SKU daquela planilha?', '第2行是什么意思？']) {
-      assert.equal(detectFileGenerationIntent(q, { replyToBotDocument: true }).active, false, `unexpected active on bot doc question for "${q}"`);
-    }
+    assert.equal(detectFileGenerationIntent('   ', { hasDocument: true }).active, false);
 
     assert.equal(detectFileGenerationIntent('exporta em csv').requestedCsv, true);
     assert.equal(detectFileGenerationIntent('导出成CSV').requestedCsv, true);
     assert.equal(detectFileGenerationIntent('gera uma planilha').requestedCsv, false);
+    assert.equal(detectFileGenerationIntent('manda em csv', { hasDocument: true }).requestedCsv, true);
+    assert.equal(detectFileGenerationIntent('发给我中文版', { hasDocument: true }).requestedCsv, false);
   });
 
   it('builds valid native .csv, .xlsx, and .docx archives with CSV-only neutralization, OOXML compatibility, and strict caps', () => {

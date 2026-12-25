@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { ApiError, type GenerateContentResponse } from '@google/genai';
-import { extractTruncatedRespondJson, extractUsage, GeminiLlmAdapter, mapGeminiError, toBufferView, type GeminiModelsClient } from '../src/ai/gemini.ts';
+import { extractTruncatedRespondJson, extractUsage, GeminiLlmAdapter, mapGeminiError, type GeminiModelsClient } from '../src/ai/gemini.ts';
 import {
   buildExtractMediaUserPrompt,
   buildRespondSystemPrompt,
@@ -9,7 +9,7 @@ import {
   EXTRACT_MEDIA_SYSTEM_PROMPT,
   TRANSCRIBE_SYSTEM_PROMPT,
 } from '../src/ai/prompts.ts';
-import { LlmError, type RespondInput } from '../src/app/ports.ts';
+import { LlmError, toBufferView, type RespondInput } from '../src/app/ports.ts';
 import { GEMINI_MEDIA_MODEL, GEMINI_MODEL } from '../src/budget/pricing.ts';
 import type { StoredMessage } from '../src/domain/types.ts';
 
@@ -115,16 +115,10 @@ describe('Gemini adapter & prompts (offline)', () => {
         levels.push(params.config?.thinkingConfig?.thinkingLevel);
         if (params.config?.thinkingConfig?.thinkingLevel === 'MEDIUM') return fakeResponse('{"notes":null}');
         if (params.config?.responseMimeType === 'application/json') {
-          if (Array.isArray(params.contents) && 'inlineData' in (params.contents[0] as object)) {
-            return fakeResponse(JSON.stringify({ text: '明天见', lang: 'zh' }), {
-              promptTokenCount: 400,
-              candidatesTokenCount: 15,
-              promptTokensDetails: [{ modality: 'AUDIO' as never, tokenCount: 350 }],
-            });
-          }
-          return fakeResponse(JSON.stringify({ terms: ['合同', 'contrato', 'assinatura'] }), {
-            promptTokenCount: 120,
-            candidatesTokenCount: 25,
+          return fakeResponse(JSON.stringify({ text: '明天见', lang: 'zh' }), {
+            promptTokenCount: 400,
+            candidatesTokenCount: 15,
+            promptTokensDetails: [{ modality: 'AUDIO' as never, tokenCount: 350 }],
           });
         }
         return fakeResponse('Ele agradeceu o esforço e ofereceu um café.', {
@@ -147,19 +141,11 @@ describe('Gemini adapter & prompts (offline)', () => {
     assert.equal(tr.lang, 'zh');
     assert.equal(tr.usage.audioInputTokens, 350);
 
-    const exp = await adapter.expandQuery({
-      text: 'O contrato já foi assinado?',
-      lang: 'pt',
-      model: GEMINI_MODEL,
-      maxOutputTokens: 128,
-    });
-    assert.deepEqual(exp.terms, ['合同', 'contrato', 'assinatura']);
-
     const resp = await adapter.respond({ ...base, maxOutputTokens: 512 });
     assert.ok(resp.text.includes('esforço'));
     assert.equal(resp.usage.outputTokens, 40);
     await adapter.consolidate({ model: GEMINI_MODEL, maxOutputTokens: 4096, scope: 'group', notes: [], messages: [original] });
-    assert.deepEqual(levels, ['LOW', 'LOW', 'LOW', 'MEDIUM']);
+    assert.deepEqual(levels, ['LOW', 'LOW', 'MEDIUM']);
   });
 
   it('formats the same local date and time in replies and memory across a UTC day boundary', async () => {

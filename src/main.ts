@@ -15,7 +15,7 @@ import { BaileysAdapter } from './whatsapp/baileys-adapter.ts';
 function createDisabledLlm(): LlmPort {
   const err = () => new LlmError('GEMINI_API_KEY is not configured', { retryable: false, possiblyBilled: false });
   const disabled = async () => { throw err(); };
-  return { consolidate: disabled, transcribe: disabled, extractMedia: disabled, selectMedia: disabled, expandQuery: disabled, respond: disabled };
+  return { consolidate: disabled, transcribe: disabled, extractMedia: disabled, selectMedia: disabled, respond: disabled };
 }
 
 /**

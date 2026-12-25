@@ -22,7 +22,7 @@ import type {
   TargetRef,
   TranscriptStatus,
 } from '../domain/types.ts';
-import { matchesTopic, mergeFullMedia, retrieveContext } from '../memory/retrieval.ts';
+import { mergeFullMedia, retrieveContext } from '../memory/retrieval.ts';
 import { extractTerms } from '../memory/search.ts';
 import { isPersonalMemoryScope, type ChatStatus, type RequestStatus, type Store } from '../memory/store.ts';
 import {
@@ -603,19 +603,13 @@ export class SinoBridgeEngine {
     const triggerMessage = this.store.getMessage(triggerId);
     if (!triggerMessage) return finish('failed', 'trigger_missing');
 
-    const requesterIsIce = this.auth.isIce({ jid: senderId });
-    const privateIce = msg.chatType === 'direct' && requesterIsIce && this.auth.isIce({ jid: msg.chatId });
-    const requesterIsAdmin = !requesterIsIce && this.auth.isAdmin({ jid: senderId });
-    const privateAdmin = msg.chatType === 'direct' && requesterIsAdmin && this.auth.isAdmin({ jid: msg.chatId });
+    const personalScope = msg.chatType === 'direct' ? this.auth.personalDirectScope(msg.chatId, senderId) : null;
+    const privateIce = Boolean(personalScope && personalScope === this.auth.iceMemoryScope);
+    const privateAdmin = Boolean(personalScope && personalScope === this.auth.adminMemoryScope);
     const privatePersonal = privateIce || privateAdmin;
-    const memoryScope = privateIce
-      ? this.auth.iceMemoryScope
-      : privateAdmin
-        ? this.auth.adminMemoryScope
-        : msg.chatType === 'group'
-          ? msg.chatId
-          : undefined;
+    const memoryScope = personalScope ?? (msg.chatType === 'group' ? msg.chatId : undefined);
     const checkMemory = Boolean(memoryScope && (!privatePersonal || !msg.isForwarded));
+    const dmLang: Lang = privateIce ? 'zh' : this.config.dmLang;
     const isBatch = !!batchTargetIds?.length;
     const single = isBatch ? null : this.resolveTarget(msg.chatId, triggerMessage, senderId, targetRef);
     let targets = (isBatch ? batchTargetIds.map(id => this.store.getMessage(id)) : [single])
@@ -633,7 +627,7 @@ export class SinoBridgeEngine {
     // Ensure target audio(s) are transcribed once (reusing stored transcripts & SHA-256 cache).
     let skippedAudioCount = 0;
     let failedAudioCount = 0;
-    const baseLangInput = { intent, instruction, chatType: msg.chatType, dmLang: this.config.dmLang };
+    const baseLangInput = { intent, instruction, chatType: msg.chatType, dmLang };
 
     for (let i = 0; i < targets.length; i++) {
       const item = targets[i]!;
@@ -670,7 +664,7 @@ export class SinoBridgeEngine {
     if (voice) {
       targets = targets.filter((t) => t.id !== triggerId);
     }
-    const langInput = { intent: effectiveIntent, instruction: effectiveInstruction, chatType: msg.chatType, dmLang: this.config.dmLang };
+    const langInput = { intent: effectiveIntent, instruction: effectiveInstruction, chatType: msg.chatType, dmLang };
 
     // Extract directly targeted images/documents on demand via gemini-4-neon (1 at a time, SHA-256 cached).
     const directMedia = await this.media.extractTargets(targets, work, () => this.auth.isChatAuthorized(msg.chatId));
@@ -686,7 +680,7 @@ export class SinoBridgeEngine {
     }
 
     const queryText = effectiveInstruction;
-    const localOnly = !msg.quoted && (effectiveIntent === 'translate' || msg.isForwarded);
+    const localOnly = !msg.quoted && msg.isForwarded;
     const personalChatIds = privateAdmin && !localOnly ? this.auth.adminDirectChatIds(msg.chatId) : [msg.chatId];
     const eligible = !localOnly
       ? privateIce
@@ -721,13 +715,9 @@ export class SinoBridgeEngine {
       : targets.find(m => m.isBot);
 
     const primaryTarget = targets[0] ?? null;
-    const isSelfInline =
-      targetRef.kind === 'self' && effectiveInstruction !== '' && primaryTarget?.id === triggerMessage.id && triggerMessage.kind === 'text';
-    const targetLang = isSelfInline
-      ? detectLang(effectiveInstruction)
-      : primaryTarget
-        ? (targets.map(inferMessageLang).find((l) => l === 'pt' || l === 'zh') ?? inferMessageLang(primaryTarget))
-        : detectLang(safeFallback);
+    const targetLang = primaryTarget
+      ? (targets.map(inferMessageLang).find((l) => l === 'pt' || l === 'zh') ?? inferMessageLang(primaryTarget))
+      : detectLang(safeFallback);
     const requesterProfile = this.store.getProfile(senderId);
     const responseLang = resolveResponseLang({ ...langInput, instruction: queryText, requesterProfile, targetLang });
 
@@ -804,57 +794,19 @@ export class SinoBridgeEngine {
       });
     }
 
-    // Expand only when group memory lacks a direct topical match.
     const model = GEMINI_MODEL;
     const notes = memoryScope ? this.store.memory(memoryScope)?.notes ?? [] : [];
     const terms = extractTerms(queryText);
-    let expandedTerms: string[] = [];
-    const needsExpansion =
-      msg.chatType === 'group' &&
-      effectiveIntent === 'ask' &&
-      targets.length === 0 &&
-      !priorReply &&
-      terms.length > 0 &&
-      !notes.some(note => matchesTopic(note.text, terms)) &&
-      this.store.countMessages(msg.chatId) > this.config.retrieval.recentMessages + 1;
-    if (needsExpansion) {
-      const expandMaxOutput = 1024;
-      const expandStartedAt = this.clock.now();
-      const exp = await callPaid(this.budget, this.clock, () => this.auth.isChatAuthorized(msg.chatId), work,
-        {
-          task: 'expand',
-          model,
-          passive: false,
-          estimate: { inputTokens: estimateTokens(effectiveInstruction) + 150, outputTokens: expandMaxOutput },
-          ref: `exp:${requestId}`,
-        },
-        () => this.llm.expandQuery({ text: effectiveInstruction, lang: responseLang, model, maxOutputTokens: expandMaxOutput }),
-      );
-      if (!exp.ok && exp.kind === 'unauthorized') {
-        return finish('denied', this.unauthorizedReason(), { targetMessageId: primaryTarget?.id ?? null, responseLang });
-      }
-      if (exp.ok) {
-        expandedTerms = exp.output.terms;
-        this.log.info('request.expanded', {
-          requestId,
-          chatId: msg.chatId,
-          termCount: expandedTerms.length,
-          latencyMs: this.clock.now() - expandStartedAt,
-          ...exp.output.usage,
-          costMicros: exp.costMicros,
-        });
-      }
-    }
 
     const ctx = retrieveContext(this.store, this.config.retrieval, {
-      triggerMessage, intent: effectiveIntent, targets, priorReply, notes, terms, expandedTerms, readable,
+      triggerMessage, intent: effectiveIntent, targets, priorReply, notes, terms, readable,
       personalChatIds,
       ice: privatePersonal && this.config.iceId ? { id: this.config.iceId, groups, named: named.map(g => g.id) } : undefined,
     });
 
     // Contextual media selection & extraction for unquoted questions (max 3 files, strictly ICE / Admin∩ICE isolated).
     let contextualExtractedDocs = false;
-    if (!msg.quoted && !msg.isForwarded && effectiveIntent !== 'translate' && queryText !== '' && !targets.some((t) => isMediaAttachmentKind(t.kind))) {
+    if (!msg.quoted && !msg.isForwarded && queryText !== '' && !targets.some((t) => isMediaAttachmentKind(t.kind))) {
       const contextual = await this.media.selectAndExtractContextual({
         requestId,
         chatId: msg.chatId,
@@ -893,62 +845,48 @@ export class SinoBridgeEngine {
     }
 
     const priorReq = priorReply ? this.store.requestByResponseMessage(priorReply.id) : null;
-    const priorTargetMsg = priorReq?.targetMessageId ? this.store.getMessage(priorReq.targetMessageId) : null;
+    const isReadableDoc = (m: StoredMessage | null | undefined): m is StoredMessage =>
+      Boolean(m && m.kind === 'document' && m.mediaStatus !== 'skipped' && readable(m));
+    const latestBefore = personalChatIds
+      .map((id) => this.store.recentBefore(id, triggerId, 1)[0])
+      .filter((m): m is StoredMessage => Boolean(m))
+      .sort((a, b) => b.timestamp - a.timestamp || b.id - a.id)[0];
     const directReplyToBot = Boolean(priorReply && targets.some((m) => m.isBot && m.id === priorReply.id));
-    const replyToBotDocument = Boolean(
-      (priorReply?.isBot && priorReply.kind === 'document' && readable(priorReply)) ||
-      targets.some((m) => m.isBot && m.kind === 'document'),
-    );
-    const prevFocusedDoc = (() => {
-      if (msg.quoted || targetRef.kind !== 'none' || targets.length > 0) return null;
-      const prev = this.store.findPreviousRelevant(msg.chatId, triggerId, senderId);
-      if (prev && prev.kind === 'document' && prev.mediaStatus !== 'skipped' && readable(prev)) return prev;
-      const last = (
-        personalChatIds.length > 1
-          ? personalChatIds
-              .flatMap((id) => this.store.recentBefore(id, triggerId, 1))
-              .sort((a, b) => a.timestamp - b.timestamp || a.id - b.id)
-              .at(-1)
-          : this.store.recentBefore(msg.chatId, triggerId, 1)[0]
-      ) ?? null;
-      if (last && !last.isBot && last.kind === 'document' && last.mediaStatus !== 'skipped' && readable(last)) return last;
-      return null;
-    })();
-    const focusedDocs: StoredMessage[] = [];
-    const seenFocused = new Set<number>();
-    const pushFocused = (doc: StoredMessage | null) => {
-      if (!doc || seenFocused.has(doc.id) || doc.kind !== 'document' || doc.mediaStatus === 'skipped' || !readable(doc)) return;
-      seenFocused.add(doc.id);
-      focusedDocs.push(doc);
+    const adjacentPriorReply = Boolean(priorReply && latestBefore?.id === priorReply.id);
+    const focusedById = new Map<number, StoredMessage>();
+    const addFocused = (m: StoredMessage | null | undefined) => {
+      if (isReadableDoc(m) && !focusedById.has(m.id)) focusedById.set(m.id, m);
     };
-    pushFocused(priorTargetMsg);
-    pushFocused(prevFocusedDoc);
-    if ((replyToBotDocument || directReplyToBot) && priorReq) {
-      const priorSourceDocs = priorReq.sources
-        .map((id) => this.store.getMessage(id))
-        .filter((src): src is StoredMessage => Boolean(src && !src.isBot && src.kind === 'document' && src.mediaExtract && src.mediaStatus !== 'skipped' && readable(src)))
-        .sort((a, b) => b.timestamp - a.timestamp || b.id - a.id);
-      for (const doc of priorSourceDocs) pushFocused(doc);
+    if (priorReq?.targetMessageId && (directReplyToBot || adjacentPriorReply)) {
+      addFocused(this.store.getMessage(priorReq.targetMessageId));
     }
-
+    if (!msg.quoted && targetRef.kind === 'none' && targets.length === 0 && latestBefore && !latestBefore.isBot) {
+      addFocused(latestBefore);
+    }
+    if (priorReq && (directReplyToBot || (adjacentPriorReply && priorReply?.kind === 'document'))) {
+      for (const doc of priorReq.sources
+        .map((id) => this.store.getMessage(id))
+        .filter((m): m is StoredMessage => isReadableDoc(m) && !m.isBot && Boolean(m.mediaExtract))
+        .sort((a, b) => b.timestamp - a.timestamp || b.id - a.id)) {
+        addFocused(doc);
+      }
+    }
+    const focusedDocs = [...focusedById.values()];
     const hasDocument =
-      replyToBotDocument ||
+      (priorReply?.kind === 'document' && (directReplyToBot || adjacentPriorReply)) ||
       targets.some((m) => m.kind === 'document') ||
       contextualExtractedDocs ||
       ctx.messages.some((m) => m.kind === 'document' && ctx.fullMediaIds.has(m.id)) ||
       focusedDocs.length > 0;
 
     const fileIntent =
-      !msg.isForwarded && effectiveIntent !== 'translate' && queryText !== ''
-        ? detectFileGenerationIntent(queryText, { hasDocument, replyToBotDocument })
+      !msg.isForwarded && queryText !== ''
+        ? detectFileGenerationIntent(queryText, { hasDocument })
         : { active: false, requestedCsv: false };
 
-    // When generating/translating/revising a focused document, ensure its full extract enters context (outside the 6k chat cap).
-    if (fileIntent.active && focusedDocs.length > 0) {
+    if (fileIntent.active) {
       const fullFocused = focusedDocs.filter((d) => !d.isBot && Boolean(d.mediaExtract));
-      if (fullFocused.length > 0) {
-        mergeFullMedia(ctx, fullFocused, groups, fullFocused.map((d) => d.id));
-      }
+      if (fullFocused.length > 0) mergeFullMedia(ctx, fullFocused, groups, fullFocused.map((d) => d.id));
     }
 
     const evidenceAuthorized = privateIce
@@ -963,7 +901,7 @@ export class SinoBridgeEngine {
       }
       return projected;
     });
-    const requesterName = requesterIsIce ? 'ICE' :
+    const requesterName = (privateIce || (msg.chatType === 'group' && this.auth.isIce({ jid: senderId }))) ? 'ICE' :
       msg.senderName ??
       requesterProfile?.displayName ??
       context.findLast((m) =>
@@ -973,9 +911,6 @@ export class SinoBridgeEngine {
       )?.senderName ??
       null;
 
-    const promptTargets = isSelfInline
-      ? targets.map((m) => (m.id === triggerId ? { ...m, text: effectiveInstruction } : m))
-      : targets;
     const openTasks =
       privatePersonal && !msg.isForwarded && memoryScope ? this.tasks.promptLines(memoryScope) : [];
     const scheduleTargets =
@@ -1016,7 +951,7 @@ export class SinoBridgeEngine {
             instruction: effectiveInstruction,
             responseLang,
             requesterName,
-            targets: promptTargets,
+            targets,
             quotedFallbackText: safeFallback,
             targetUnavailable,
             context, memory: ctx.memory, groupNames: ctx.groupNames,

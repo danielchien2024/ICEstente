@@ -3,9 +3,8 @@ import type { Lang } from '../domain/types.ts';
 export function introReply(botName: string): string {
   return [
     `Olá! Sou o ${botName}, intérprete bilíngue (português ⇄ chinês) para texto, áudio, imagens e documentos.`,
-    `• *@${botName}* — explica a última mensagem ou a mensagem respondida no contexto do grupo`,
-    `• *<texto> @${botName} t* ou *@${botName} t* — traduz direto (o texto escrito, a mensagem respondida ou a última mensagem)`,
-    `• *@${botName} <pergunta>* — tira dúvidas (ou responda a uma mensagem minha para continuar)`,
+    `• *@${botName}* — explica ou traduz a última mensagem ou a mensagem respondida no contexto do grupo`,
+    `• *@${botName} <pedido ou pergunta>* — traduz, responde dúvidas ou gera arquivos (ou responda a uma mensagem minha para continuar)`,
     `• *@${botName} help* — mostra esta mensagem novamente`,
   ].join('\n');
 }

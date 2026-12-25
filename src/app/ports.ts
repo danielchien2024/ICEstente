@@ -10,6 +10,13 @@ export interface Clock {
 
 export const systemClock: Clock = { now: () => Date.now() };
 
+/** Wraps a Uint8Array in a Buffer view without copying its underlying ArrayBuffer. */
+export function toBufferView(bytes: Uint8Array): Buffer {
+  return Buffer.isBuffer(bytes)
+    ? bytes
+    : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
 export interface Logger {
   debug(event: string, data?: Record<string, unknown>): void;
   info(event: string, data?: Record<string, unknown>): void;
@@ -104,18 +111,6 @@ export interface SelectMediaOutput {
   usage: TokenUsage;
 }
 
-export interface ExpandQueryInput {
-  text: string;
-  lang: Lang;
-  model: string;
-  maxOutputTokens: number;
-}
-
-export interface ExpandQueryOutput {
-  terms: string[];
-  usage: TokenUsage;
-}
-
 export interface MemoryNote {
   text: string;
   sources: number[];
@@ -205,6 +200,5 @@ export interface LlmPort {
   transcribe(input: TranscribeInput): Promise<TranscribeOutput>;
   extractMedia(input: ExtractMediaInput): Promise<ExtractMediaOutput>;
   selectMedia(input: SelectMediaInput): Promise<SelectMediaOutput>;
-  expandQuery(input: ExpandQueryInput): Promise<ExpandQueryOutput>;
   respond(input: RespondInput): Promise<RespondOutput>;
 }

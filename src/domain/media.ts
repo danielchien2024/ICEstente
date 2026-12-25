@@ -1,4 +1,4 @@
-import { detectLang, truncate } from './text.ts';
+import { detectLang, sliceUtf16Safe, truncate } from './text.ts';
 import type { DetectedLang, MessageKind } from './types.ts';
 
 /** Pure media validation, MIME normalization, extract splitting, and safe text-file decoding (zero I/O). */
@@ -160,10 +160,7 @@ export function capMediaExtract(
   let out = raw.trim();
   let cut = truncated;
   if (out.length > maxChars) {
-    let slice = out.slice(0, maxChars);
-    const last = slice.charCodeAt(slice.length - 1);
-    if (last >= 0xd800 && last <= 0xdbff) slice = slice.slice(0, -1);
-    out = slice.trimEnd();
+    out = sliceUtf16Safe(out, maxChars).trimEnd();
     cut = true;
   }
   if (cut && !out.includes('[leitura parcial]')) {
@@ -263,16 +260,10 @@ export function decodeTextMedia(
     const sep = kept.length > 0 ? 1 : 0;
     if (chars + sep + line.length > maxChars) {
       const room = maxChars - chars - sep;
-      if (room > 0) {
-        let slice = line.slice(0, room);
-        if (slice.length > 0) {
-          const lastCode = slice.charCodeAt(slice.length - 1);
-          if (lastCode >= 0xd800 && lastCode <= 0xdbff) slice = slice.slice(0, -1);
-        }
-        if (slice.length > 0) {
-          kept.push(slice);
-          chars += sep + slice.length;
-        }
+      const slice = sliceUtf16Safe(line, room);
+      if (slice.length > 0) {
+        kept.push(slice);
+        chars += sep + slice.length;
       }
       truncated = true;
       break;

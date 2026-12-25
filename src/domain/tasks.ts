@@ -1,5 +1,5 @@
 import type { LocalTimeParts } from './local-clock.ts';
-import { detectLang } from './text.ts';
+import { parseHashIdList } from './text.ts';
 import type { Lang } from './types.ts';
 
 export type TaskCommand =
@@ -25,18 +25,7 @@ export function parseTaskCommand(raw: string | null | undefined): TaskCommand | 
   if (addMatch) return { kind: 'add', text: addMatch[1]!.replace(/\s+/g, ' ').trim() };
 
   const okMatch = /^\/ok(?:\s+([\s\S]*))?$/i.exec(text);
-  if (!okMatch) return null;
-
-  const arg = (okMatch[1] ?? '').trim();
-  const tokens = arg ? arg.split(/[\s,]+/).filter(Boolean) : [];
-  const ids: number[] = [];
-  for (const token of tokens) {
-    const m = /^#?([1-9]\d*)$/.exec(token);
-    const id = m ? Number(m[1]) : NaN;
-    if (!Number.isSafeInteger(id)) return { kind: 'done', ids: [] };
-    if (!ids.includes(id)) ids.push(id);
-  }
-  return { kind: 'done', ids };
+  return okMatch ? { kind: 'done', ids: parseHashIdList(okMatch[1] ?? '') } : null;
 }
 
 export function isCreatedBeforeLocalNine(created: LocalTimeParts, todayDate: string): boolean {
@@ -51,20 +40,6 @@ export function pickMostRecentTaskChatId(tasks: readonly StoredTask[]): string |
     }
   }
   return latest?.chatId ?? null;
-}
-
-export function resolveTaskLang(opts: {
-  text?: string | null;
-  profile: { pt: number; zh: number } | null;
-  fallbackText?: string | null;
-  defaultLang: Lang;
-}): Lang {
-  const direct = detectLang(opts.text);
-  if (direct === 'pt' || direct === 'zh') return direct;
-  if (opts.profile && opts.profile.pt !== opts.profile.zh) return opts.profile.zh > opts.profile.pt ? 'zh' : 'pt';
-  const fallback = detectLang(opts.fallbackText);
-  if (fallback === 'pt' || fallback === 'zh') return fallback;
-  return opts.defaultLang;
 }
 
 export function formatTasksForPrompt(tasks: readonly StoredTask[]): string[] {

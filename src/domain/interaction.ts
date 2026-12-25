@@ -5,10 +5,8 @@ import type { ChatType, FeedbackEmoji, InboundMessage, Intent, Lang, TargetRef }
 /**
  * Minimal deterministic trigger classifier (0 AI calls):
  * - Stickers are always ignored.
- * - Group: responds ONLY to @mention (`@bot`, `<text> @bot t`, `@bot help`, `@bot <question>`) or reply to a bot message.
+ * - Group: responds ONLY to @mention (`@bot`, `@bot help`, `@bot <request>`) or reply to a bot message.
  * - Direct (authorized senders only): responds to forwards and natural messages.
- * - Natural-language interpretation (language directives, tone, audience like "pro ICE", doubts)
- *   is delegated directly to Gemini via `<USER_INSTRUCTION>` and `<CONVERSATION_CONTEXT>`.
  */
 
 type Interaction =
@@ -54,14 +52,6 @@ function stripBotMentions(text: string, bot: BotIdentity): { text: string; menti
   return { text: out.replace(/\s+/g, ' ').trim(), mentioned };
 }
 
-function parseGroupTranslate(raw: string, bot: BotIdentity): string | null {
-  const pats = botMentionPatterns(bot);
-  const re = new RegExp(`^([\\s\\S]*?)(?<![A-Za-z0-9._%+-])(?:${pats.join('|')})\\s+t$`, 'iu');
-  const m = re.exec(raw);
-  if (!m) return null;
-  return stripBotMentions(m[1] ?? '', bot).text;
-}
-
 function targetFor(msg: InboundMessage, fallback: TargetRef): TargetRef {
   return msg.quoted ? { kind: 'quoted', waId: msg.quoted.messageId } : fallback;
 }
@@ -98,15 +88,6 @@ export function classifyInteraction(msg: InboundMessage, opts: ClassifyOptions):
   // Group chat: silent on forwarded messages and unless invoked via @mention or reply to bot.
   if (msg.isForwarded) return { type: 'none' };
   if (mentioned && /^help$/i.test(instruction)) return { type: 'help' };
-  const translateText = parseGroupTranslate(raw, bot);
-  if (translateText !== null) {
-    return {
-      type: 'request',
-      intent: 'translate',
-      instruction: translateText,
-      target: targetFor(msg, hasMedia || translateText ? { kind: 'self' } : { kind: 'previous' }),
-    };
-  }
   if (mentioned) {
     if (instruction === '') return { type: 'request', intent: 'explain', instruction: '', target: targetFor(msg, hasMedia ? { kind: 'self' } : { kind: 'previous' }) };
     return { type: 'request', intent: 'ask', instruction, target: targetFor(msg, hasMedia ? { kind: 'self' } : { kind: 'none' }) };
@@ -132,8 +113,8 @@ interface ResponseLangInput {
 /**
  * Lightweight default response language (used for system notices and as Gemini's fallback
  * when `<USER_INSTRUCTION>` does not specify a target language or audience):
- * - Direct: forwarded text (`intent=translate`) flips to opposite; text written in pt/zh replies in that language; otherwise `dmLang`.
- * - Group: `@bot t` or lone `@mention` flips to opposite of target (`pt ⇄ zh`); otherwise instruction language →
+ * - Direct: forwarded text (`intent=translate`) flips to opposite; own text in pt/zh replies in that language; otherwise `dmLang` (`zh` for ICE).
+ * - Group: lone `@mention` flips to opposite of target (`pt ⇄ zh`); otherwise instruction language →
  *   requester's predominant language → opposite of target → `dmLang`.
  */
 export function resolveResponseLang(input: ResponseLangInput): Lang {
@@ -147,7 +128,7 @@ export function resolveResponseLang(input: ResponseLangInput): Lang {
     return meaningful && insLang !== 'und' ? insLang : input.dmLang;
   }
 
-  if ((input.intent === 'translate' || (input.intent === 'explain' && text === '')) && oppositeTarget) {
+  if (input.intent === 'explain' && text === '' && oppositeTarget) {
     return oppositeTarget;
   }
   if (meaningful && insLang !== 'und') return insLang;

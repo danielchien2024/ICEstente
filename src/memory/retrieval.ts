@@ -25,7 +25,6 @@ interface RetrievalInput {
   personalChatIds?: readonly string[];
   ice?: { id: string; groups: ReadonlyMap<string, string>; named: readonly string[] };
   readable?: (m: StoredMessage) => boolean;
-  expandedTerms?: readonly string[];
 }
 
 export function matchesTopic(text: string, terms: readonly string[]): boolean {
@@ -218,9 +217,8 @@ export function retrieveContext(store: Store, cfg: Config['retrieval'], input: R
   }
 
   if (history) {
-    const questionQuery = input.expandedTerms?.length ? buildFtsQuery([...terms, ...input.expandedTerms]) : query;
-    if (questionQuery) {
-      for (const m of store.search(personalChats, questionQuery, SEARCH_LIMIT)) add(m, { fullMedia: true });
+    if (query) {
+      for (const m of store.search(personalChats, query, SEARCH_LIMIT)) add(m, { fullMedia: true });
     }
     // Only quoted, previous and forwarded content adds terms beyond the request itself (summary only for media).
     const extra = targets.filter(m => m.id !== triggerMessage.id || m.isForwarded).flatMap(m => extractTerms(summaryBody(m)));

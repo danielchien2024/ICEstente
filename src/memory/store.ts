@@ -609,11 +609,6 @@ export class Store {
     return r ? toMessage(r) : null;
   }
 
-  /** Total non-bot + bot messages persisted in a chat (used to skip redundant FTS expansion). */
-  countMessages(chatId: string): number {
-    return Number(this.get('SELECT COUNT(*) AS c FROM messages WHERE chat_id = ?', chatId)?.['c'] ?? 0);
-  }
-
   /** Looks up an already-completed transcript for an identical audio content hash (SHA-256). */
   findTranscriptByAudioHash(sha256: string): { transcript: string; lang: DetectedLang; model: string } | null {
     const r = this.get(

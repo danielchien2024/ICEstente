@@ -1,7 +1,7 @@
 # AGENTS.md — Instruções para agentes de IA neste repositório
 
 ## Contexto
-SinoBridge: intérprete conversacional bilíngue pt-BR ⇄ zh-Hans com memória contextual para grupos comuns do WhatsApp. Leia [ARCHITECTURE.md](ARCHITECTURE.md) (decisões ADR) e [ROADMAP.md](ROADMAP.md) (fase atual e critérios de aceitação) antes de qualquer alteração.
+ICEstente: intérprete conversacional bilíngue pt-BR ⇄ zh-Hans com memória contextual para grupos e DMs do WhatsApp. Leia [ARCHITECTURE.md](ARCHITECTURE.md) (decisões ADR) e [ROADMAP.md](ROADMAP.md) (fase atual e critérios de aceitação) antes de qualquer alteração.
 
 ## Regras invioláveis
 1. **Não publicar** (`git push`, PRs, releases) sem autorização explícita do proprietário.

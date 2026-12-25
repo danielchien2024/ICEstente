@@ -74,6 +74,27 @@ export class AuthService {
     return this.config.admins.size > 0 ? ADMIN_MEMORY_SCOPE : undefined;
   }
 
+  /** Configured personal scopes (Admin and/or ICE). */
+  personalScopes(): string[] {
+    return [this.adminMemoryScope, this.iceMemoryScope].filter((s): s is string => Boolean(s));
+  }
+
+  /** Resolves the personal memory/command owner scope for an ICE or Admin DM (null for other chats/senders). */
+  personalDirectScope(chatId: string, senderId = chatId): string | null {
+    if (this.isIce({ jid: senderId }) && this.isIce({ jid: chatId })) {
+      return this.iceMemoryScope ?? null;
+    }
+    if (this.isAdmin({ jid: senderId }) && this.isAdmin({ jid: chatId })) {
+      return this.adminMemoryScope ?? null;
+    }
+    return null;
+  }
+
+  /** Verifies that `chatId` is an active authorized DM belonging to `scope`. */
+  async isPersonalDirectAuthorized(scope: string, chatId: string): Promise<boolean> {
+    return this.personalDirectScope(chatId) === scope && (await this.isChatAuthorized(chatId));
+  }
+
   private resolveIce(now: number): ResolvedIdentity | null {
     const principal = this.config.iceId;
     if (!principal) return null;

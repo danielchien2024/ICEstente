@@ -134,8 +134,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(trReply.status, 'replied');
     assert.equal(store.getMessageByWaId(groupId, 'a1')?.mediaRef, null, 'mediaRef must be cleared after transcription');
 
-    // Later cross-language question finds the transcribed audio in memory without re-transcribing.
-    llm.onExpand = async () => ({ terms: ['公司', '明天'], usage: { inputTokens: 80, outputTokens: 20 } });
+    // Later question finds the transcribed audio in recent context without re-transcribing.
     const askReply = await engine.onMessage(
       groupMsg(groupId, {
         messageId: 'ask_audio',
@@ -333,7 +332,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
       { chatId: groupId, triggerMessageId: stuckAudio.id, requesterId: 'u1', intent: 'ask', instruction: 'hi', targetKind: 'none' },
       clock.now(),
     );
-    budget.reserve({ task: 'expand', model: GEMINI_MODEL, passive: false, continuation: true, estimate: { inputTokens: 100, outputTokens: 10 }, now: clock.now() });
+    budget.reserve({ task: 'respond', model: GEMINI_MODEL, passive: false, continuation: true, estimate: { inputTokens: 100, outputTokens: 10 }, now: clock.now() });
 
     clock.advance(20 * 60_000);
     const rec = engine.recover();
@@ -432,7 +431,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     }
   });
 
-  it('prevents forwarded messages from skewing profile, flags ambiguous lone mentions, dedups audio by hash, and skips redundant expansion', async () => {
+  it('prevents forwarded messages from skewing profile, flags ambiguous lone mentions, and dedups audio by hash', async () => {
     const { engine, wa, llm, store, clock, groupId } = setup({ HISTORY_WINDOW_MESSAGES: '4' });
     const sameBytes = new Uint8Array([42, 43, 44, 45]);
     wa.audios.set('hash_ref_1', { bytes: sameBytes, mimeType: 'audio/ogg' });
@@ -511,23 +510,6 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     );
     assert.ok(llm.respondCalls.at(-1)?.context.some((m) => m.waId === 'amb_1'));
     assert.ok(llm.respondCalls.at(-1)?.context.some((m) => m.waId === 'amb_2'));
-    // Total messages in group (4) <= recentMessages+1 (5) -> redundant expandQuery was skipped!
-    assert.equal(llm.expandCalls.length, 0);
-
-    // 4. Once history exceeds recent window, expandQuery runs for history questions.
-    for (let i = 0; i < 4; i++) {
-      await engine.onMessage(groupMsg(groupId, { messageId: `more_${i}`, text: `Mensagem extra ${i}`, timestamp: clock.now() + 30_000 + i * 1000 }));
-    }
-    await engine.onMessage(
-      groupMsg(groupId, {
-        messageId: 'ask_hist',
-        sender: { jid: '5511999991111@s.whatsapp.net' },
-        timestamp: clock.now() + 40_000,
-        text: '@SinoBridge qual foi o horário da reunião?',
-        mentions: ['999000111@lid'],
-      }),
-    );
-    assert.equal(llm.expandCalls.length, 1);
   });
 
   it('retries truncated Gemini responses with doubled maxOutputTokens and appends notice if still truncated', async () => {
@@ -868,30 +850,8 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(bad.store.getMessageByWaId(bad.groupId, 'bad_a1')?.transcriptStatus, 'pending');
   });
 
-  it('enforces centralized authorization across expandQuery, respond retries, budget/error notices, disconnects, and send failures', async () => {
-    // 1. Revocation before expandQuery stops before calling expandQuery or respond.
-    const s1 = setup({ HISTORY_WINDOW_MESSAGES: '1' });
-    for (let i = 0; i < 4; i++) {
-      await s1.engine.onMessage(groupMsg(s1.groupId, { messageId: `h_${i}`, text: `Histórico ${i}`, timestamp: s1.clock.now() + i * 1000 }));
-    }
-    // Revoke authorization inside expandQuery before respond runs -> respond must NOT be called.
-    s1.llm.onExpand = async () => {
-      s1.wa.groups.set(s1.groupId, [{ jid: '5511900000000@s.whatsapp.net' }, { jid: '8613800138000@s.whatsapp.net' }]);
-      await s1.engine.onParticipantsChanged(s1.groupId, {
-        action: 'remove',
-        participants: [{ jid: '5511999991111@s.whatsapp.net', phone: '5511999991111' }],
-      });
-      return { terms: ['Histórico'], usage: { inputTokens: 50, outputTokens: 10 } };
-    };
-    const rExp = await s1.engine.onMessage(
-      groupMsg(s1.groupId, { messageId: 'ask_exp', text: '@SinoBridge o que falaram?', mentions: ['999000111@lid'], timestamp: s1.clock.now() + 5000 }),
-    );
-    assert.equal(rExp.status, 'denied');
-    assert.equal(s1.llm.expandCalls.length, 1);
-    assert.equal(s1.llm.respondCalls.length, 0, 'respond must not run after revocation during expandQuery');
-    assert.equal(s1.wa.sent.length, 0);
-
-    // 2. Revocation during respond attempt 1 (truncation retry AND retryable error retry) must block attempt 2 & errorReply.
+  it('enforces centralized authorization across respond retries, budget/error notices, disconnects, and send failures', async () => {
+    // 1. Revocation during respond attempt 1 (truncation retry AND retryable error retry) must block attempt 2 & errorReply.
     const s2 = setup();
     s2.llm.onRespond = async () => {
       s2.wa.groups.set(s2.groupId, [{ jid: '5511900000000@s.whatsapp.net' }, { jid: '8613800138000@s.whatsapp.net' }]);
@@ -1120,7 +1080,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     }
   });
 
-  it('prioritizes opposite language on group translate/lone-mention, passes natural directives to Gemini, and respects ICEstente identity', async () => {
+  it('prioritizes opposite language on group lone-mention, passes natural directives to Gemini, and respects ICEstente identity', async () => {
     const { engine, wa, llm, clock, groupId } = setup({ BOT_NAME: 'ICEstente', DM_DEFAULT_LANG: 'zh' });
     wa.bot = { ids: wa.bot.ids, name: 'ICEstente' };
 
@@ -1133,7 +1093,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
       await engine.onMessage(groupMsg(groupId, { messageId: `ip_${i}`, sender: ice, senderName: 'ICE', text: `第${i}条中文消息，确认一下`, timestamp: clock.now() + 10_000 + i * 1000 }));
     }
 
-    // 1. Daniel quotes a Portuguese message and calls `@ICEstente t` -> default responseLang is zh (opposite)!
+    // 1. Daniel quotes a Portuguese message and calls bare `@ICEstente` -> default responseLang is zh (opposite)!
     const ptMsg = 'O despachante confirmou que o contêiner foi liberado no Canal Verde.';
     await engine.onMessage(groupMsg(groupId, { messageId: 'pt_target', sender: daniel, senderName: 'Daniel', text: ptMsg, timestamp: clock.now() + 20_000 }));
     const rPtToZh = await engine.onMessage(
@@ -1141,7 +1101,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
         messageId: 'ask_pt_to_zh',
         sender: daniel,
         senderName: 'Daniel',
-        text: '@ICEstente t',
+        text: '@ICEstente',
         quoted: { messageId: 'pt_target' },
         timestamp: clock.now() + 21_000,
       }),
@@ -1164,15 +1124,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(rZhToPt.status, 'replied');
     if (rZhToPt.status === 'replied') assert.equal(rZhToPt.responseLang, 'pt');
 
-    // 3. Inline `明天下午三点开会 @ICEstente t` strips suffix so target is pure zh -> replies in pt!
-    const rInline = await engine.onMessage(
-      groupMsg(groupId, { messageId: 'inline_tr', sender: daniel, senderName: 'Daniel', text: '明天下午三点开会 @ICEstente t', timestamp: clock.now() + 24_000 }),
-    );
-    assert.equal(rInline.status, 'replied');
-    if (rInline.status === 'replied') assert.equal(rInline.responseLang, 'pt');
-    assert.equal(llm.respondCalls.at(-1)?.targets[0]?.text, '明天下午三点开会');
-
-    // 4. Natural-language instruction ("@ICEstente traduza pro ICE") is passed cleanly to Gemini with quoted target.
+    // 3. Natural-language instruction ("@ICEstente traduza pro ICE") is passed cleanly to Gemini with quoted target.
     const rNatural = await engine.onMessage(
       groupMsg(groupId, {
         messageId: 'nat_ice',
@@ -1187,7 +1139,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(llm.respondCalls.at(-1)?.instruction, 'traduza pro ICE');
     assert.equal(llm.respondCalls.at(-1)?.targets[0]?.waId, 'pt_target');
 
-    // 5. Visible name ICEstente appears in `@ICEstente help` intro reply.
+    // 4. Visible name ICEstente appears in `@ICEstente help` intro reply (without removed `t` suffix).
     const rHelp = await engine.onMessage(
       groupMsg(groupId, {
         messageId: 'ice_help',
@@ -1199,6 +1151,7 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     );
     assert.equal(rHelp.status, 'help_replied');
     assert.ok(wa.sent.at(-1)?.text.includes('ICEstente'));
+    assert.equal(wa.sent.at(-1)?.text.includes('@ICEstente t'), false);
   });
 
   it('grounds the requester in their WhatsApp identity when group messages address or refer to ICE without a mention', async () => {
@@ -1233,7 +1186,6 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(second.targets[0]?.text, aboutIce);
     assert.equal(second.targets[0]!.isForwarded, true);
     assert.equal(llm.respondCalls.length, 2);
-    assert.equal(llm.expandCalls.length, 0);
   });
 
   it('passes recent context, forwards, audio transcripts, and prior bot reply sources to Gemini on unquoted natural doubt expressions without extra AI calls', async () => {
@@ -1328,14 +1280,13 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     );
     assert.equal(rDoubtGroup.status, 'replied');
     if (rDoubtGroup.status === 'replied') assert.equal(rDoubtGroup.responseLang, 'pt');
-    assert.equal(llm.expandCalls.length, 0, 'immediate unquoted follow-up doubt must NOT trigger an extra expandQuery call');
     const grpDoubtCall = llm.respondCalls.at(-1)!;
     assert.ok(grpDoubtCall.context.some((m) => m.waId === 'old_term'), 'original source from immediately preceding bot reply must be carried into context');
     assert.ok(grpDoubtCall.context.some((m) => m.isBot), 'immediately preceding bot explanation must be in context');
   });
 
-  it('handles DM instructions in any language, suppresses redundant lone mentions during processing, expands context on post-reply mention, and avoids unnecessary expandQuery calls', async () => {
-    const { engine, wa, llm, clock, groupId } = setup({
+  it('handles DM instructions in any language, suppresses redundant lone mentions during processing, and expands context on post-reply mention', async () => {
+    const { engine, wa, llm, clock } = setup({
       BOT_NAME: 'ICEstente',
       DM_DEFAULT_LANG: 'zh',
       FORWARD_BATCH_WINDOW_MS: '60',
@@ -1411,52 +1362,6 @@ describe('SinoBridgeEngine (offline end-to-end)', () => {
     assert.equal(ptInsCall.intent, 'ask');
     assert.equal(ptInsCall.instruction, 'Explique em português o que significa Canal Verde.');
     assert.equal(ptInsCall.targets.length, 0);
-    // Even with > HISTORY_WINDOW_MESSAGES (2) in DM, 0 expandQuery calls were made!
-    assert.equal(llm.expandCalls.length, 0);
-
-    // 4. In a group with > HISTORY_WINDOW_MESSAGES (2), simple requests (lone mention, quoted instruction, reply to bot) skip expandQuery; open history question runs it.
-    for (let i = 0; i < 4; i++) {
-      clock.advance(1_000);
-      await engine.onMessage(groupMsg(groupId, { messageId: `lat_${i}`, text: `Mensagem histórica ${i}`, timestamp: clock.now() }));
-    }
-    clock.advance(1_000);
-    await engine.onMessage(groupMsg(groupId, { messageId: 'lat_lone', sender: daniel, text: '@ICEstente', mentions: ['999000111@lid'], timestamp: clock.now() }));
-    clock.advance(1_000);
-    await engine.onMessage(
-      groupMsg(groupId, {
-        messageId: 'lat_quoted',
-        sender: daniel,
-        text: '@ICEstente traduza pro ICE',
-        quoted: { messageId: 'lat_0' },
-        mentions: ['999000111@lid'],
-        timestamp: clock.now(),
-      }),
-    );
-    const lastBotWaId = wa.sent.at(-1)!.waId;
-    clock.advance(1_000);
-    await engine.onMessage(
-      groupMsg(groupId, {
-        messageId: 'lat_cont',
-        sender: daniel,
-        text: 'pode resumir mais?',
-        quoted: { messageId: lastBotWaId, sender: { jid: '999000111@lid' } },
-        timestamp: clock.now(),
-      }),
-    );
-    assert.equal(llm.expandCalls.length, 0, 'lone mention, quoted instruction and continue must NOT call expandQuery');
-
-    // Genuine open group history question after conversation moves on -> DOES call expandQuery once.
-    clock.advance(10 * 60_000);
-    await engine.onMessage(
-      groupMsg(groupId, {
-        messageId: 'lat_open_q',
-        sender: daniel,
-        text: '@ICEstente qual foi o valor do frete combinado?',
-        mentions: ['999000111@lid'],
-        timestamp: clock.now(),
-      }),
-    );
-    assert.equal(llm.expandCalls.length, 1, 'open group history question beyond recent window still uses cross-language expandQuery');
   });
 });
 
@@ -1516,7 +1421,6 @@ describe('Phase 4 contextual memory', () => {
     assert.equal(reply.instruction, 'O que Deborah disse no grupo Mare?');
     assert.equal(reply.targets[0]?.waId, 'question');
     assert.equal(llm.transcribeCalls.length, 2);
-    assert.equal(llm.expandCalls.length, 0);
     await engine.memory.idle();
   });
 
@@ -1577,7 +1481,6 @@ describe('Phase 4 contextual memory', () => {
     assert.ok(llm.respondCalls.at(-1)!.context.some(m => m.waId === 'again'));
     await engine.memory.idle();
     await engine.onMessage(groupMsg(groupId, { text: '@SinoBridge Como ficou Nimbo?', timestamp: clock.now() }));
-    assert.equal(llm.expandCalls.length, 0, 'a matching note avoids paid expansion');
     assert.ok(llm.respondCalls.at(-1)!.context.some(m => m.waId === 'change'));
     await engine.memory.idle();
   });
@@ -1977,23 +1880,42 @@ describe('Phase 4 contextual memory', () => {
     assert.equal(wa.sent.length, 0);
     assert.equal(llm.respondCalls.length, 0);
 
-    // 2. Captionless forwarded unsupported format (.zip) in dm_ice -> deterministic pt notice, 0 tokens, NO memory activation.
+    // 2. Captionless forwarded unsupported format (.zip) in dm_ice -> defaults to zh for ICE (even with DM_DEFAULT_LANG=pt), 0 tokens, NO memory activation.
     const docRes = await engine.onMessage(dmIce('dm_zip', {
       kind: 'document',
       text: undefined,
       isForwarded: true,
-      media: { mimeType: 'application/zip', fileName: 'backup.zip', fileBytes: 4096, skipReason: 'unsupported_format' },
+      media: { mimeType: 'application/zip', fileName: 'backup.zip', fileBytes: 4096 },
     }));
     assert.equal(docRes.status, 'replied');
     if (docRes.status === 'replied') {
       assert.equal(docRes.costMicros, 0);
+      assert.equal(docRes.responseLang, 'zh');
       assert.equal(store.getRequest(docRes.requestId)?.statusReason, 'unsupported_media');
     }
-    assert.match(wa.sent.at(-1)!.text, /não leio vídeos ou outros formatos/i);
+    assert.match(wa.sent.at(-1)!.text, /暂不支持视频/);
     assert.equal(llm.respondCalls.length, 0);
     await engine.memory.idle();
     assert.equal(store.memory('ice:5511999992222'), null);
     assert.equal(llm.consolidateCalls.length, 0);
+
+    // Non-ICE authorizer DM still uses configured DM_DEFAULT_LANG (pt).
+    const authDm = '5511999991111@s.whatsapp.net';
+    const authZip = await engine.onMessage(groupMsg(authDm, {
+      chatType: 'direct',
+      sender: { jid: authDm },
+      senderName: 'Daniel',
+      messageId: 'auth_zip',
+      kind: 'document',
+      text: undefined,
+      isForwarded: true,
+      media: { mimeType: 'application/zip', fileName: 'backup.zip', fileBytes: 4096 },
+      timestamp: clock.now(),
+    }));
+    assert.equal(authZip.status, 'replied');
+    if (authZip.status === 'replied') assert.equal(authZip.responseLang, 'pt');
+    assert.match(wa.sent.at(-1)!.text, /não leio vídeos ou outros formatos/i);
+    assert.equal(llm.respondCalls.length, 0);
 
     // 3. Group bare @mention quoting captionless video (requester speaks zh) -> deterministic zh notice, 0 tokens, NO memory activation.
     await engine.onMessage(groupMsg(groupId, { messageId: 'g_zh_prof', sender: { jid: ice }, text: '我先发一个视频', timestamp: clock.now() }));
@@ -2014,7 +1936,7 @@ describe('Phase 4 contextual memory', () => {
       messageId: 'g_prev_zip',
       kind: 'document',
       text: undefined,
-      media: { mimeType: 'application/zip', fileName: 'anexo.zip', fileBytes: 1024, skipReason: 'unsupported_format' },
+      media: { mimeType: 'application/zip', fileName: 'anexo.zip', fileBytes: 1024 },
       timestamp: clock.now() + 6000,
     }));
     await engine.onMessage(groupMsg(groupId, { messageId: 'g_prev_other', kind: 'other', text: undefined, timestamp: clock.now() + 6500 }));
@@ -2057,11 +1979,29 @@ describe('Phase 4 contextual memory', () => {
     assert.equal(capVid.status, 'replied');
     assert.equal(llm.respondCalls.at(-1)?.targets[0]?.waId, 'dm_vid_cap');
 
+    // ICE DM forwarded audio defaults to zh (even with DM_DEFAULT_LANG=pt); forwarded zh text still flips to pt and own pt text stays pt.
+    wa.audios.set('ice_fwd_aud', { bytes: new Uint8Array([1, 2, 3]), mimeType: 'audio/ogg' });
+    const iceFwdAud = await engine.onMessage(dmIce('dm_ice_fwd_aud', {
+      kind: 'audio',
+      text: undefined,
+      isForwarded: true,
+      audio: { seconds: 5, mimeType: 'audio/ogg', mediaRef: 'ice_fwd_aud' },
+    }));
+    assert.equal(iceFwdAud.status, 'replied');
+    if (iceFwdAud.status === 'replied') assert.equal(iceFwdAud.responseLang, 'zh');
+
+    const iceFwdZh = await engine.onMessage(dmIce('dm_ice_fwd_zh', { text: '明天上午十点确认合同', isForwarded: true }));
+    assert.equal(iceFwdZh.status, 'replied');
+    if (iceFwdZh.status === 'replied') assert.equal(iceFwdZh.responseLang, 'pt');
+    const iceOwnPt = await engine.onMessage(dmIce('dm_ice_own_pt', { text: 'Qual foi o prazo combinado?' }));
+    assert.equal(iceOwnPt.status, 'replied');
+    if (iceOwnPt.status === 'replied') assert.equal(iceOwnPt.responseLang, 'pt');
+
     await engine.onMessage(groupMsg(groupId, {
       messageId: 'g_zip_cap',
       kind: 'document',
       text: '这个压缩包发错了，请忽略',
-      media: { mimeType: 'application/zip', fileName: 'errado.zip', fileBytes: 1024, skipReason: 'unsupported_format' },
+      media: { mimeType: 'application/zip', fileName: 'errado.zip', fileBytes: 1024 },
       timestamp: clock.now() + 9000,
     }));
     const quoteZipCap = await engine.onMessage(groupMsg(groupId, {
@@ -2076,33 +2016,8 @@ describe('Phase 4 contextual memory', () => {
     await engine.memory.idle();
   });
 
-  it('logs expandQuery tokens/cost without message content and includes error on memory.update_failed', async () => {
-    const { engine, llm, sink, store, clock, groupId } = setup({ HISTORY_WINDOW_MESSAGES: '2' });
-    for (let i = 0; i < 4; i++) {
-      await engine.onMessage(groupMsg(groupId, { messageId: `ex_${i}`, text: `Mensagem ${i}`, timestamp: clock.now() + i * 1000 }));
-    }
-    llm.onExpand = async () => ({
-      terms: ['frete_secreto', '运费'],
-      usage: { inputTokens: 90, outputTokens: 40, thoughtsTokens: 25 },
-    });
-    const res = await engine.onMessage(groupMsg(groupId, {
-      messageId: 'ex_ask', sender: { jid: '5511999991111@s.whatsapp.net' },
-      text: '@SinoBridge qual foi o frete confidencial?', timestamp: clock.now() + 10_000,
-    }));
-    assert.equal(res.status, 'replied');
-    const expLog = sink.entries().find((e) => e.event === 'request.expanded');
-    assert.ok(expLog);
-    assert.equal(expLog.inputTokens, 90);
-    assert.equal(expLog.outputTokens, 40);
-    assert.equal(expLog.thoughtsTokens, 25);
-    assert.equal(expLog.termCount, 2);
-    assert.ok(typeof expLog.costMicros === 'number' && expLog.costMicros > 0);
-    const expLine = JSON.stringify(expLog);
-    assert.equal(expLine.includes('frete_secreto'), false);
-    assert.equal(expLine.includes('confidencial'), false);
-
-    // memory.update_failed includes err.message when consolidation throws unexpectedly.
-    await engine.memory.idle();
+  it('includes error on memory.update_failed when consolidation throws unexpectedly', async () => {
+    const { engine, sink, store, clock, groupId } = setup({ HISTORY_WINDOW_MESSAGES: '2' });
     const origDelta = store.memoryDelta.bind(store);
     store.memoryDelta = () => { throw new Error('disk_io_boom'); };
     try {
@@ -2234,7 +2149,7 @@ describe('Phase 4 contextual memory', () => {
     assert.equal(wa.sent.length, 1);
     const intro = wa.sent[0]!.text;
     assert.match(intro, /@ICEstente/);
-    assert.match(intro, /@ICEstente t/);
+    assert.equal(/@ICEstente t/.test(intro), false);
     assert.match(intro, /@ICEstente help/);
     assert.equal(/resumindo/i.test(intro), false);
     assert.equal(llm.respondCalls.length, 0);

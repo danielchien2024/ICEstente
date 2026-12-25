@@ -1,8 +1,9 @@
 import { DatabaseSync } from 'node:sqlite';
+import { createLocalClock } from '../domain/local-clock.ts';
 import { transaction } from '../memory/database.ts';
 import { costMicros, priceFor, PRICING, usdToMicros, type PriceTable, type TokenUsage } from './pricing.ts';
 
-const billingDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/Los_Angeles', dateStyle: 'short' });
+const billingClock = createLocalClock('America/Los_Angeles');
 
 const DEFAULT_MONTHLY_BUDGET_USD = 100;
 
@@ -24,7 +25,7 @@ interface BudgetLedgerOptions {
 }
 
 export interface ReserveInput {
-  task: 'transcribe' | 'expand' | 'respond' | 'consolidate' | 'extract_media' | 'select_media';
+  task: 'transcribe' | 'respond' | 'consolidate' | 'extract_media' | 'select_media';
   model: string;
   passive: boolean;
   /**
@@ -97,7 +98,7 @@ export class BudgetLedger {
   }
 
   snapshot(now: number): BudgetSnapshot {
-    return this.snapshotFor(billingDate.format(now).slice(0, 7));
+    return this.snapshotFor(billingClock.parts(now).date.slice(0, 7));
   }
 
   private snapshotFor(month: string): BudgetSnapshot {
@@ -120,7 +121,7 @@ export class BudgetLedger {
   reserve(input: ReserveInput): ReserveResult {
     const price = priceFor(this.pricing, input.model);
     const reservedMicros = costMicros(price, input.estimate);
-    const day = billingDate.format(input.now);
+    const day = billingClock.parts(input.now).date;
     const month = day.slice(0, 7);
 
     return transaction(this.db, () => {
