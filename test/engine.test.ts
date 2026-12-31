@@ -98,7 +98,7 @@ describe('ICEstenteEngine (offline end-to-end)', () => {
 
     // Unauthorized DM ignored; call rejected; sticker ignored; captionless video returns 0-token notice in ICE zh fallback.
     assert.equal((await engine.onMessage(makeDmMsg(FRIEND_JID, { text: 'oi', timestamp: clock.now() }))).status, 'ignored');
-    assert.equal(await engine.onCall({ callId: 'c1', from: { jid: FRIEND_JID }, chatId: FRIEND_JID, isGroup: false, isVideo: true }), true);
+    assert.equal(await engine.onCall({ callId: 'c1', from: { jid: FRIEND_JID }, isGroup: false, isVideo: true }), true);
     assert.equal((await engine.onMessage(makeDmMsg(ICE_JID, { kind: 'sticker', timestamp: clock.now() }))).status, 'ignored');
     assert.equal((await engine.onMessage(makeDmMsg(ICE_JID, { kind: 'video', timestamp: clock.now() }))).status, 'replied');
     assert.match(wa.sent.at(-1)!.text, /暂不支持视频/);

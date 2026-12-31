@@ -61,7 +61,6 @@ export function billingMonth(now: number): string {
 export type BudgetDenyReason = 'monthly_limit';
 
 interface BudgetSnapshot {
-  month: string;
   monthSpentMicros: number;
   /** Monthly ceiling in micro-dollars (0 means tracking only, no blocking). */
   monthlyLimitMicros: number;
@@ -153,7 +152,6 @@ export class BudgetLedger {
     const monthSpentMicros = Number(row.spent);
     const monthlyLimitMicros = this.monthlyLimitMicros;
     return {
-      month,
       monthSpentMicros,
       monthlyLimitMicros,
       monthlyRemainingMicros: monthlyLimitMicros > 0 ? Math.max(0, monthlyLimitMicros - monthSpentMicros) : null,
@@ -256,17 +254,11 @@ export async function callPaid<T extends { usage: TokenUsage }>(
   | { ok: true; output: T; costMicros: number }
   | { ok: false; kind: 'unauthorized' }
   | { ok: false; kind: 'budget_denied'; reason: BudgetDenyReason }
-  | { ok: false; kind: 'config_error'; reason: string }
   | { ok: false; kind: 'llm_error'; error: string; retryable: boolean; possiblyBilled: boolean }
 > {
   if (!(await authorized())) return { ok: false, kind: 'unauthorized' };
 
-  let reservation;
-  try {
-    reservation = budget.reserve({ ...reserveInput, now: clock.now(), continuation: work.admitted });
-  } catch (err) {
-    return { ok: false, kind: 'config_error', reason: err instanceof Error ? err.message : 'pricing_error' };
-  }
+  const reservation = budget.reserve({ ...reserveInput, now: clock.now(), continuation: work.admitted });
   if (!reservation.ok) return { ok: false, kind: 'budget_denied', reason: reservation.reason };
 
   work.admitted = true;

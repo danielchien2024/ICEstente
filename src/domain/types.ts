@@ -65,7 +65,6 @@ export interface InboundMessage {
 export interface InboundCall {
   callId: string;
   from: PersonRef;
-  chatId: string;
   isGroup: boolean;
   isVideo: boolean;
 }

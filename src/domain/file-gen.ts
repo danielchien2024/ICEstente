@@ -102,7 +102,6 @@ export function detectFileGenerationIntent(query: string, ctx: { hasDocument?: b
 
 /** Strips characters illegal in XML 1.0 and replaces lone UTF-16 surrogates. */
 function sanitizeXmlText(text: string): string {
-  // eslint-disable-next-line no-control-regex
   return text.toWellFormed().replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '');
 }
 

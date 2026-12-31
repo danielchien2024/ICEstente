@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { classifyInteraction, introReply, normalizeFeedbackEmoji, resolveResponseLang, type BotIdentity } from '../src/domain/interaction.ts';
-import { detectLang, estimateTokens, fold, parseHashIdList, resolvePersonalLang, sliceUtf16Safe, truncate } from '../src/domain/text.ts';
+import { detectLang, estimateTokens, fold, sliceUtf16Safe, truncate } from '../src/domain/text.ts';
 import type { InboundMessage } from '../src/domain/types.ts';
 import { BOT_JID, BOT_LID } from './fakes.ts';
 
@@ -35,11 +35,6 @@ describe('domain/text & domain/interaction', () => {
     assert.equal(fold('Tradução e Reuniões'), 'traducao e reunioes');
     assert.equal(sliceUtf16Safe('ab😀cd', 3), 'ab');
     assert.equal(truncate('abcdef', 4), 'abc…');
-    assert.deepEqual(parseHashIdList('#2, 1 #2 3'), [2, 1, 3]);
-    assert.deepEqual(parseHashIdList('1 abc'), []);
-    assert.equal(resolvePersonalLang({ profile: { pt: 3, zh: 1 }, defaultLang: 'zh' }), 'pt');
-    assert.equal(resolvePersonalLang({ profile: null, fallbackText: '中文定时', defaultLang: 'pt' }), 'zh');
-    assert.equal(resolvePersonalLang({ profile: null, defaultLang: 'zh' }), 'zh');
   });
 
   it('classifies group mentions, group-only help (@bot help & @bot /help), DM triggers without help, and feedback emojis', () => {

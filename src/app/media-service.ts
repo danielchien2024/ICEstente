@@ -232,9 +232,8 @@ export class MediaService {
     }
 
     const sha256 = createHash('sha256').update(payload.bytes).digest('hex');
-    const hashKey = `audio:${sha256}`;
-    while (this.byHash.has(hashKey)) {
-      await this.byHash.get(hashKey);
+    while (this.byHash.has(sha256)) {
+      await this.byHash.get(sha256);
       if (!(await this.isChatActive(msg.chatId))) {
         this.store.releaseMedia(msg.id, fallbackStatus);
         return { message: msg, status: 'unauthorized' };
@@ -251,11 +250,11 @@ export class MediaService {
     }
 
     const pending = this.transcribeAudioBytes(msg, payload, sha256, passive, work);
-    this.byHash.set(hashKey, pending);
+    this.byHash.set(sha256, pending);
     try {
       return await pending;
     } finally {
-      this.byHash.delete(hashKey);
+      this.byHash.delete(sha256);
     }
   }
 
@@ -307,9 +306,8 @@ export class MediaService {
 
     if (step.kind !== 'llm_error') {
       this.store.releaseMedia(msg.id, this.config.audio.mode === 'eager' ? 'pending' : 'none');
-      if (step.kind === 'config_error') this.log.error('transcribe.budget_config_error', { messageId: msg.id, reason: step.reason });
       if (step.kind === 'budget_denied') return { message: msg, status: 'deferred_budget', budgetReason: step.reason };
-      return { message: msg, status: step.kind === 'unauthorized' ? 'unauthorized' : 'failed', stopQueue: true };
+      return { message: msg, status: 'unauthorized', stopQueue: true };
     }
 
     const { message, retryAt } = this.failAudio(msg, step.retryable);
@@ -743,27 +741,16 @@ export class MediaService {
       },
       () => this.llm.extractMedia(extractInput),
     );
-    return this.finishPaidExtract(msg, spec.mimeType, bytes.byteLength, sha256, startedAt, step, inputTruncated);
-  }
 
-  private finishPaidExtract(
-    msg: StoredMessage,
-    mimeType: string,
-    byteLength: number,
-    sha256: string,
-    startedAt: number,
-    step: Awaited<ReturnType<typeof callPaid<{ extract: string; usage: { inputTokens: number; outputTokens: number; thoughtsTokens?: number }; truncated?: boolean }>>>,
-    inputTruncated = false,
-  ): MediaAttemptResult {
     if (step.ok) {
       const capped = capMediaExtract(step.output.extract, step.output.truncated === true || inputTruncated);
-      this.store.completeAttachment(msg.id, capped.extract, sha256, byteLength);
+      this.store.completeAttachment(msg.id, capped.extract, sha256, bytes.byteLength);
       this.log.info('media.extracted', {
         messageId: msg.id,
         chatId: msg.chatId,
         kind: msg.kind,
-        mimeType,
-        bytes: byteLength,
+        mimeType: spec.mimeType,
+        bytes: bytes.byteLength,
         latencyMs: this.clock.now() - startedAt,
         truncated: capped.truncated,
         ...step.output.usage,
@@ -781,11 +768,6 @@ export class MediaService {
       this.store.releaseMedia(msg.id, 'none');
       return { message: this.store.getMessage(msg.id), status: 'deferred_budget', budgetReason: step.reason };
     }
-    if (step.kind === 'config_error') {
-      this.store.releaseMedia(msg.id, 'none');
-      this.log.error('media.budget_config_error', { messageId: msg.id, reason: step.reason });
-      return { message: this.store.getMessage(msg.id), status: 'failed' };
-    }
 
     const permanent = !step.retryable;
     const updated = this.store.failAttachment(msg.id, permanent);
@@ -793,8 +775,8 @@ export class MediaService {
       messageId: msg.id,
       chatId: msg.chatId,
       kind: msg.kind,
-      mimeType,
-      bytes: byteLength,
+      mimeType: spec.mimeType,
+      bytes: bytes.byteLength,
       fileName: msg.mediaName,
       transient: !permanent,
       possiblyBilled: step.possiblyBilled,

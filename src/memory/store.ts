@@ -827,18 +827,4 @@ export class Store {
     for (const id of ids) (removed.has(id) ? deleted : missing).push(id);
     return { deleted, missing };
   }
-
-  compactSchedules(owner: string): StoredSchedule[] {
-    const items = this.listPendingSchedules(owner);
-    if (items.every((item, i) => item.id === i + 1)) return items;
-    return transaction(this.db, () =>
-      items.map((item, i) => {
-        const nextId = i + 1;
-        if (item.id !== nextId) {
-          this.run('UPDATE scheduled_messages SET id = ? WHERE owner = ? AND id = ?', nextId, owner, item.id);
-        }
-        return { ...item, id: nextId };
-      }),
-    );
-  }
 }

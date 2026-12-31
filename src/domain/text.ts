@@ -77,29 +77,3 @@ export function sliceUtf16Safe(text: string, maxCodeUnits: number): string {
 export function truncate(text: string, maxChars: number): string {
   return text.length <= maxChars ? text : `${sliceUtf16Safe(text, Math.max(0, maxChars - 1))}…`;
 }
-
-/** Parses a space/comma-separated list of positive `#ID` integers (deduplicated; empty if any token is invalid). */
-export function parseHashIdList(raw: string): number[] {
-  const trimmed = raw.trim();
-  const tokens = trimmed ? trimmed.split(/[\s,]+/).filter(Boolean) : [];
-  const ids: number[] = [];
-  for (const token of tokens) {
-    const m = /^#?([1-9]\d*)$/.exec(token);
-    const id = m ? Number(m[1]) : NaN;
-    if (!Number.isSafeInteger(id)) return [];
-    if (!ids.includes(id)) ids.push(id);
-  }
-  return ids;
-}
-
-/** Resolves reply language for personal DM commands/notices: profile -> fallback text -> defaultLang. */
-export function resolvePersonalLang(opts: {
-  profile: { pt: number; zh: number } | null;
-  fallbackText?: string | null;
-  defaultLang: Lang;
-}): Lang {
-  if (opts.profile && opts.profile.pt !== opts.profile.zh) return opts.profile.zh > opts.profile.pt ? 'zh' : 'pt';
-  const fallback = detectLang(opts.fallbackText);
-  if (fallback === 'pt' || fallback === 'zh') return fallback;
-  return opts.defaultLang;
-}

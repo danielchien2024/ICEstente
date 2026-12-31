@@ -307,7 +307,6 @@ export function normalizeCall(ev: WACallEvent): InboundCall | null {
   return {
     callId: ev.id,
     from,
-    chatId,
     isGroup: ev.isGroup === true || isGroupJid(chatId),
     isVideo: ev.isVideo === true,
   };

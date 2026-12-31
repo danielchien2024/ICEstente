@@ -84,22 +84,3 @@ export function createLocalClock(timeZone: string): LocalClock {
 
   return { timeZone, parts, formatDateTime, toUtcMs };
 }
-
-export function isWeekday(weekday: string): boolean {
-  return weekday !== 'Sat' && weekday !== 'Sun';
-}
-
-/** Returns 09:00 of the next Mon–Fri business opening (today 09:00 if weekday before 09:00; else next weekday 09:00). */
-export function nextBusinessOpening(ms: number, clock: LocalClock): number {
-  const p = clock.parts(ms);
-  if (isWeekday(p.weekday) && p.hour < 9) {
-    return clock.toUtcMs(p.year, p.month, p.day, 9, 0)!;
-  }
-  const baseDayMs = Date.UTC(p.year, p.month - 1, p.day);
-  for (let add = 1; add <= 7; add++) {
-    const d = new Date(baseDayMs + add * 86_400_000);
-    const utc = clock.toUtcMs(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), 9, 0);
-    if (utc !== null && isWeekday(clock.parts(utc).weekday)) return utc;
-  }
-  return ms;
-}

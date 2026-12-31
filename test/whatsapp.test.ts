@@ -208,10 +208,11 @@ describe('WhatsApp adapter (Baileys v7 offline)', () => {
       await h.wa.sendDocument(AUTH_JID, { bytes: new Uint8Array([80, 75, 3, 4]), mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', fileName: 'out.xlsx', caption: 'Ok' });
       assert.equal(h.sock.sentDocs[0]?.fileName, 'out.xlsx');
 
-      // loggedOut halts and invalidates authorization.
-      h.sock.emit('connection.update', { connection: 'close', lastDisconnect: { date: new Date(start), error: Object.assign(new Error('loggedOut'), { output: { statusCode: DisconnectReason.loggedOut } }) } });
+      // loggedOut halts, sanitizes disconnect error, and invalidates authorization.
+      h.sock.emit('connection.update', { connection: 'close', lastDisconnect: { date: new Date(start), error: Object.assign(new Error('loggedOut https://x.test?token=abc'), { output: { statusCode: DisconnectReason.loggedOut } }) } });
       await h.settle();
       assert.equal(h.wa.isConnected(), false);
+      assert.ok(h.sink.entries().some((e) => e.event === 'wa.disconnected' && String(e.error).includes('<url>') && !String(e.error).includes('token=abc')));
       assert.ok(h.sink.entries().some((e) => e.event === 'wa.session_invalid'));
       assert.equal(await h.engine.auth.isChatAuthorized(g), false);
     } finally {

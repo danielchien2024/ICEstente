@@ -15,4 +15,4 @@
 *.ogg binary
 *.opus binary
 *.mp3 binary
-*.sqlite binary
+*.db binary

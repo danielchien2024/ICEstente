@@ -18,10 +18,10 @@ const WORD_G = /[\p{L}\p{N}]+/gu;
 
 const PT_STOPWORDS = new Set(
   (
-    'a o e é de da do das dos em no na nos nas um uma uns umas para pra por com sem que se ele ela eles elas ' +
-    'eu tu voce voces nos isso isto esse essa este esta aquele aquela ao aos as os mas ou como mais muito ' +
-    'ja nao sim foi ser ter tem sao esta estao vai vou the and sobre qual quais quando onde quem porque ' +
-    'disse falou dizer ontem hoje amanha aqui la tambem entao ate seu sua seus suas meu minha'
+    'das dos nos nas uma uns umas para pra por com sem que ele ela eles elas ' +
+    'voce voces isso isto esse essa este esta aquele aquela aos mas como mais muito ' +
+    'nao sim foi ser ter tem sao estao vai vou the and sobre qual quais quando onde quem porque ' +
+    'disse falou dizer ontem hoje amanha aqui tambem entao ate seu sua seus suas meu minha'
   ).split(/\s+/),
 );
 

@@ -31,7 +31,7 @@ import type { BotIdentity } from '../domain/interaction.ts';
 import type { InboundCall, InboundMessage, InboundReaction, PersonRef } from '../domain/types.ts';
 import type { Store } from '../memory/store.ts';
 import { readStatusCode } from '../ops/logger.ts';
-import { createSqliteAuthState, type SqliteAuthHandle } from './auth-store.ts';
+import type { SqliteAuthHandle } from './auth-store.ts';
 import {
   buildPersonRef,
   deserializeMediaRef,
@@ -95,8 +95,7 @@ interface BaileysAdapterOptions {
   store: Store;
   log: Logger;
   clock?: Clock;
-  /** Optional override for auth handle (e.g. in-memory SQLite in tests). */
-  authHandle?: SqliteAuthHandle;
+  authHandle: SqliteAuthHandle;
   /** Optional override for socket creation (unit tests). */
   socketFactory?: (cfg: UserFacingSocketConfig) => BaileysSocketLike;
   /** Optional override for WA Web version fetch (unit tests). */
@@ -187,8 +186,7 @@ export class BaileysAdapter implements WhatsAppPort {
   private readonly onQr: (qr: string) => void;
   private readonly onPairingCode: (code: string) => void;
 
-  private auth: SqliteAuthHandle | null;
-  private readonly ownsAuth: boolean;
+  private readonly auth: SqliteAuthHandle;
   private hooks: BaileysEngineHooks | null = null;
   private sock: BaileysSocketLike | null = null;
   private phase: ConnectionPhase = 'idle';
@@ -217,8 +215,7 @@ export class BaileysAdapter implements WhatsAppPort {
     this.historyStart = Number(this.store.getKv('history_start_ms'));
     this.log = opts.log;
     this.clock = opts.clock ?? systemClock;
-    this.auth = opts.authHandle ?? null;
-    this.ownsAuth = !opts.authHandle;
+    this.auth = opts.authHandle;
     this.socketFactory = opts.socketFactory ?? ((cfg) => makeWASocket(cfg) as unknown as BaileysSocketLike);
     this.fetchVersion =
       opts.fetchVersion ??
@@ -374,9 +371,6 @@ export class BaileysAdapter implements WhatsAppPort {
     if (!this.hooks) throw new Error('Baileys hooks must be bound before start()');
     this.stopped = false;
     this.acceptingEvents = true;
-    if (!this.auth) {
-      this.auth = createSqliteAuthState(this.config.wa.sessionDbPath);
-    }
     this.startMaintenanceLoop();
     await this.openSocket();
   }
@@ -414,10 +408,6 @@ export class BaileysAdapter implements WhatsAppPort {
     this.phase = 'stopped';
     this.cleanupSocket();
     this.recentMessages.clear();
-    if (this.ownsAuth && this.auth) {
-      this.auth.close();
-      this.auth = null;
-    }
   }
 
   private cleanupSocket(): void {
@@ -432,14 +422,14 @@ export class BaileysAdapter implements WhatsAppPort {
   }
 
   private async openSocket(): Promise<void> {
-    if (this.stopped || !this.acceptingEvents || this.starting || !this.auth) return;
+    if (this.stopped || !this.acceptingEvents || this.starting) return;
     this.starting = true;
     this.phase = 'connecting';
 
     try {
       this.cleanupSocket();
       const version = await this.fetchVersion();
-      if (this.stopped || !this.acceptingEvents || !this.auth) return;
+      if (this.stopped || !this.acceptingEvents) return;
       const cacheableKeys = makeCacheableSignalKeyStore(this.auth.state.keys, SILENT_LOGGER);
 
       const sock = this.socketFactory({
@@ -492,13 +482,11 @@ export class BaileysAdapter implements WhatsAppPort {
   private attachEvents(sock: BaileysSocketLike): void {
     sock.ev.on('creds.update', () => {
       this.updateBotIdentity(sock);
-      if (this.auth) {
-        this.trackTask(
-          this.auth.saveCreds().catch((err) => {
-            this.log.error('wa.save_creds_failed', { error: err });
-          }),
-        );
-      }
+      this.trackTask(
+        this.auth.saveCreds().catch((err) => {
+          this.log.error('wa.save_creds_failed', { error: err });
+        }),
+      );
     });
 
     sock.ev.on('connection.update', (update) => {
@@ -643,8 +631,10 @@ export class BaileysAdapter implements WhatsAppPort {
 
     if (connection === 'close') {
       const statusCode = readStatusCode(lastDisconnect?.error);
-      const reasonMsg = lastDisconnect?.error instanceof Error ? lastDisconnect.error.message : '';
-      this.log.warn('wa.disconnected', { statusCode, reason: reasonMsg });
+      this.log.warn('wa.disconnected', {
+        statusCode,
+        ...(lastDisconnect?.error !== undefined ? { error: lastDisconnect.error } : {}),
+      });
 
       if (this.stopped || !this.acceptingEvents) {
         this.phase = 'stopped';

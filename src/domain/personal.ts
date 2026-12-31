@@ -1,5 +1,5 @@
-import { isWeekday, nextBusinessOpening, type LocalClock } from './local-clock.ts';
-import { parseHashIdList } from './text.ts';
+import type { LocalClock } from './local-clock.ts';
+import { detectLang } from './text.ts';
 import type { ChatType, Lang } from './types.ts';
 
 /** Pure domain rules, parsers, and formatters for Admin and ICE personal scheduled messages (0 I/O). */
@@ -27,6 +27,49 @@ export interface StoredSchedule {
   targetChatId: string;
   text: string;
   sendAt: number;
+}
+
+function parseHashIdList(raw: string): number[] {
+  const trimmed = raw.trim();
+  const tokens = trimmed ? trimmed.split(/[\s,]+/).filter(Boolean) : [];
+  const ids: number[] = [];
+  for (const token of tokens) {
+    const m = /^#?([1-9]\d*)$/.exec(token);
+    const id = m ? Number(m[1]) : NaN;
+    if (!Number.isSafeInteger(id)) return [];
+    if (!ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
+
+function isWeekday(weekday: string): boolean {
+  return weekday !== 'Sat' && weekday !== 'Sun';
+}
+
+function nextBusinessOpening(ms: number, clock: LocalClock): number {
+  const p = clock.parts(ms);
+  if (isWeekday(p.weekday) && p.hour < 9) {
+    return clock.toUtcMs(p.year, p.month, p.day, 9, 0)!;
+  }
+  const baseDayMs = Date.UTC(p.year, p.month - 1, p.day);
+  for (let add = 1; add <= 7; add++) {
+    const d = new Date(baseDayMs + add * 86_400_000);
+    const utc = clock.toUtcMs(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), 9, 0);
+    if (utc !== null && isWeekday(clock.parts(utc).weekday)) return utc;
+  }
+  return ms;
+}
+
+/** Resolves reply language for personal DM schedule commands: profile -> fallback text -> defaultLang. */
+export function resolvePersonalLang(opts: {
+  profile: { pt: number; zh: number } | null;
+  fallbackText?: string | null;
+  defaultLang: Lang;
+}): Lang {
+  if (opts.profile && opts.profile.pt !== opts.profile.zh) return opts.profile.zh > opts.profile.pt ? 'zh' : 'pt';
+  const fallback = detectLang(opts.fallbackText);
+  if (fallback === 'pt' || fallback === 'zh') return fallback;
+  return opts.defaultLang;
 }
 
 /** Deterministic, case-insensitive parser for `/s` and `/sx <id...>` (0 AI calls). */

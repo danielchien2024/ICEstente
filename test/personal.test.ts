@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { buildRespondJsonSchema } from '../src/ai/prompts.ts';
 import { createLocalClock } from '../src/domain/local-clock.ts';
-import { parseScheduleCommand, resolveScheduleSendAt } from '../src/domain/personal.ts';
+import { parseScheduleCommand, resolvePersonalLang, resolveScheduleSendAt } from '../src/domain/personal.ts';
 import { ADMIN_MEMORY_SCOPE } from '../src/memory/store.ts';
 import { AUTH_JID, BOT_JID, createTestEngine, FRIEND_JID, ICE_JID, makeDmMsg } from './fakes.ts';
 
@@ -24,10 +24,13 @@ function setupPersonal(initialIso = '2026-12-14T11:30:00Z', env: Record<string, 
 describe('Personal scheduled messages (Admin & ICE DMs)', () => {
   it('parses /s and /sx, resolves local business-opening timestamps, and composes modular respond schema', () => {
     assert.deepEqual(parseScheduleCommand('/S'), { kind: 'list' });
-    assert.deepEqual(parseScheduleCommand('/sx #2, 1'), { kind: 'cancel', ids: [2, 1] });
-    assert.deepEqual(parseScheduleCommand('/sx abc'), { kind: 'cancel', ids: [] });
+    assert.deepEqual(parseScheduleCommand('/sx #2, 1 #2 3'), { kind: 'cancel', ids: [2, 1, 3] });
+    assert.deepEqual(parseScheduleCommand('/sx 1 abc'), { kind: 'cancel', ids: [] });
     assert.equal(parseScheduleCommand('/t teste'), null);
     assert.equal(parseScheduleCommand('/ok 1'), null);
+    assert.equal(resolvePersonalLang({ profile: { pt: 3, zh: 1 }, defaultLang: 'zh' }), 'pt');
+    assert.equal(resolvePersonalLang({ profile: null, fallbackText: '中文定时', defaultLang: 'pt' }), 'zh');
+    assert.equal(resolvePersonalLang({ profile: null, defaultLang: 'zh' }), 'zh');
 
     const tz = createLocalClock('America/Sao_Paulo');
     // Null sendAt: weekday before 09:00 -> today 09:00; Friday 15:00 -> Monday 09:00; explicit past rejected.
@@ -64,7 +67,7 @@ describe('Personal scheduled messages (Admin & ICE DMs)', () => {
     assert.equal(store.db.prepare('SELECT COUNT(*) AS c FROM message_fts').get()!.c, 0);
   });
 
-  it('creates natural schedules with target validation & rollback, and dispatches due items with revalidation and compaction', async () => {
+  it('creates natural schedules with target validation & rollback, and dispatches due items with revalidation', async () => {
     const { engine, wa, llm, store, clock, sink, groupId } = setupPersonal('2026-12-18T17:00:00Z'); // Fri 14:00 SP
     await engine.auth.evaluateGroup(groupId);
 
@@ -96,13 +99,13 @@ describe('Personal scheduled messages (Admin & ICE DMs)', () => {
     assert.equal(store.listPendingSchedules(ADMIN_MEMORY_SCOPE).length, 1);
     wa.sendError = null;
 
-    // 3. Create #2 (to stay pending for Monday compaction) & #3 (revoked group), then advance to Mon 09:05 SP.
+    // 3. Create #2 (future schedule) & #3 (revoked group), then advance to Mon 09:05 SP.
     store.createSchedule(ADMIN_MEMORY_SCOPE, AUTH_JID, 'Futuro terça', Date.parse('2026-12-22T15:00:00Z'));
     store.ensureChat('revoked@g.us', 'group', 'Revogado');
     store.setChatStatus('revoked@g.us', 'left', null, clock.now());
     store.createSchedule(ADMIN_MEMORY_SCOPE, 'revoked@g.us', 'Descartar', Date.parse('2026-12-21T11:00:00Z'));
 
-    // Suspended group defers without deleting; once active, dispatches & compacts remaining #2 -> #1.
+    // Suspended group defers without deleting; once active, dispatches due item and preserves future #2.
     clock.set('2026-12-21T12:05:00Z');
     wa.groups.set(groupId, null);
     store.invalidateActiveGroups(groupId);
@@ -114,7 +117,7 @@ describe('Personal scheduled messages (Admin & ICE DMs)', () => {
     await engine.runMaintenance();
     assert.equal(wa.sent.at(-1)?.chatId, groupId);
     assert.equal(wa.sent.at(-1)?.text, 'Segredo Agendado Operacoes');
-    assert.deepEqual(store.listPendingSchedules(ADMIN_MEMORY_SCOPE).map((s) => s.id), [1]);
+    assert.deepEqual(store.listPendingSchedules(ADMIN_MEMORY_SCOPE).map((s) => s.id), [2]);
     assert.equal(sink.lines.join('\n').includes('Segredo Agendado Operacoes'), false);
   });
 });

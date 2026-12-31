@@ -1,8 +1,8 @@
 {
-  "displayName": "ICEstente sem sinal de saúde",
+  "displayName": "ICEstente missing health heartbeat",
   "combiner": "OR",
   "conditions": [{
-    "displayName": "Sem confirmação de operação há 20 minutos",
+    "displayName": "No healthy heartbeat received for 20 minutes",
     "conditionAbsent": {
       "filter": "resource.type = \"global\" AND metric.type = \"custom.googleapis.com/icestente/healthy\"",
       "duration": "1200s"
@@ -10,6 +10,6 @@
   }],
   "documentation": {
     "mimeType": "text/markdown",
-    "content": "Verifique VM, serviço, conexão do WhatsApp, espaço em disco e último backup pelo túnel IAP."
+    "content": "Check the VM, systemd services, WhatsApp connection, free disk space, and latest backup over the IAP SSH tunnel."
   }
 }

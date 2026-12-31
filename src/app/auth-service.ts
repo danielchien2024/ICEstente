@@ -71,11 +71,6 @@ export class AuthService {
     return this.config.admins.size > 0 ? ADMIN_MEMORY_SCOPE : undefined;
   }
 
-  /** Configured personal scopes (Admin and/or ICE). */
-  personalScopes(): string[] {
-    return [this.adminMemoryScope, this.iceMemoryScope].filter((s): s is string => Boolean(s));
-  }
-
   /** Resolves the personal memory/command owner scope for an ICE or Admin DM (null for other chats/senders). */
   personalDirectScope(chatId: string, senderId = chatId): string | null {
     const senderRole = this.participantRole({ jid: senderId });
@@ -108,7 +103,7 @@ export class AuthService {
 
   /** Unified Admin identity (all configured ADMIN_NUMBERS/LIDs, strictly distinct from ICE). */
   isAdmin(ref: PersonRef): boolean {
-    return this.participantRole(ref) === 'admin';
+    return this.config.admins.size > 0 && this.participantRole(ref) === 'admin';
   }
 
   /** Validates whether `owner` may still dispatch a scheduled message to `targetChatId`. */
@@ -259,19 +254,14 @@ export class AuthService {
   /** Single source of truth for whether a chat may process requests, call Gemini, or receive replies. */
   async isChatAuthorized(chatId: string): Promise<boolean> {
     if (!this.isConnected()) return false;
-    const chat = this.store.getChat(chatId);
-    if (!chat) return false;
-    if (chat.type === 'direct') return chat.status === 'active' && this.checkDirectSender({ jid: chatId }).authorized;
-    return (await this.isGroupActive(chatId)) && (await this.checkGroupForMessage(chatId)) === 'active';
-  }
-
-  /** Checks whether a group is still authorized, awaiting any in-flight evaluation first. */
-  private async isGroupActive(chatId: string): Promise<boolean> {
-    if (!this.isConnected()) return false;
     await this.inFlightEval.get(chatId);
     if (!this.isConnected()) return false;
     const chat = this.store.getChat(chatId);
-    return chat?.status === 'active' && chat.evaluatedAt !== null;
+    if (!chat) return false;
+    if (chat.type === 'direct') return chat.status === 'active' && this.checkDirectSender({ jid: chatId }).authorized;
+    if (chat.status !== 'active' || chat.evaluatedAt === null) return false;
+    if (this.clock.now() - chat.evaluatedAt < STATUS_RECHECK_TTL_MS) return true;
+    return (await this.evaluateGroup(chatId)) === 'active';
   }
 
   /** Fast path for inbound group messages: awaits in-flight eval and reuses fresh status within TTL. */

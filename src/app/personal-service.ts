@@ -8,13 +8,13 @@ import {
   formatSchedulesCancelled,
   formatScheduleTarget,
   parseScheduleCommand,
+  resolvePersonalLang,
   resolveScheduleSendAt,
   type ScheduleCommand,
   type ScheduleSpec,
   type ScheduleTarget,
   type StoredSchedule,
 } from '../domain/personal.ts';
-import { resolvePersonalLang } from '../domain/text.ts';
 import type { InboundMessage, Lang } from '../domain/types.ts';
 import type { Store } from '../memory/store.ts';
 import type { AuthService } from './auth-service.ts';
@@ -49,7 +49,7 @@ interface PersonalServiceDeps {
  * Personal-scope scheduled messages service for Admin (unified DMs) and ICE DMs:
  * - Intercepts `/s` and `/sx` at 0 tokens outside conversation history/FTS5.
  * - Validates and rolls back natural scheduled messages from the main respond turn.
- * - Runs due schedule dispatch (revalidating access) and Monday 09:00 `#1..#N` compaction.
+ * - Dispatches due scheduled messages after revalidating destination access.
  */
 export class PersonalService {
   private readonly store: Store;
@@ -82,20 +82,6 @@ export class PersonalService {
     return owner === this.auth.iceMemoryScope ? 'zh' : this.config.dmLang;
   }
 
-  private async sendDirect(
-    chatId: string,
-    text: string,
-    replyToWaId?: string,
-  ): Promise<{ status: 'sent'; waId: string } | { status: 'send_failed' }> {
-    try {
-      const sent = await this.wa.sendMessage(chatId, text, replyToWaId ? { replyToWaId } : undefined);
-      return { status: 'sent', waId: sent.waId };
-    } catch (err) {
-      this.log.warn('schedule.send_failed', { chatId, error: err });
-      return { status: 'send_failed' };
-    }
-  }
-
   /** Intercepts own non-forwarded text `/s` and `/sx` commands in Admin/ICE DMs before message persistence. */
   async tryHandleDirectMessage(
     msg: InboundMessage,
@@ -126,9 +112,13 @@ export class PersonalService {
         return { status: 'ignored', reason: this.auth.isConnected() ? 'unauthorized_dm' : 'disconnected' };
       }
       const replyText = this.executeCommand(owner, msg.chatId, senderId, cmd);
-      const sent = await this.sendDirect(msg.chatId, replyText, msg.messageId);
-      if (sent.status !== 'sent') return { status: 'ignored', reason: 'send_failed' };
-      return { status: 'schedule_replied', responseWaId: sent.waId };
+      try {
+        const sent = await this.wa.sendMessage(msg.chatId, replyText, { replyToWaId: msg.messageId });
+        return { status: 'schedule_replied', responseWaId: sent.waId };
+      } catch (err) {
+        this.log.warn('schedule.send_failed', { chatId: msg.chatId, error: err });
+        return { status: 'ignored', reason: 'send_failed' };
+      }
     });
   }
 
@@ -215,26 +205,25 @@ export class PersonalService {
     }
   }
 
-  /** Periodic/reconnect maintenance: dispatches due scheduled messages and compacts IDs on Mondays from 09:00. */
+  /** Periodic/reconnect maintenance: dispatches due scheduled messages. */
   runMaintenance(): Promise<void> {
     if (this.maintenanceRun) return this.maintenanceRun;
-    const run = this.runDueSchedulesAndCompact().finally(() => {
+    const run = this.runDueSchedules().finally(() => {
       if (this.maintenanceRun === run) this.maintenanceRun = null;
     });
     this.maintenanceRun = run;
     return run;
   }
 
-  private async runDueSchedulesAndCompact(): Promise<void> {
+  private async runDueSchedules(): Promise<void> {
     if (this.isStopping() || !this.auth.isConnected()) return;
 
-    const deferredOwners = new Set<string>();
     for (const item of this.store.listDueSchedules(this.clock.now())) {
       if (this.isStopping() || !this.auth.isConnected()) return;
-      const outcome = await this.enqueueChatTask(item.targetChatId, async () => {
-        if (this.isStopping() || !this.auth.isConnected()) return 'stop' as const;
+      const stopped = await this.enqueueChatTask(item.targetChatId, async () => {
+        if (this.isStopping() || !this.auth.isConnected()) return true;
         const access = await this.auth.checkScheduleTarget(item.owner, item.targetChatId);
-        if (access === 'defer') return 'defer' as const;
+        if (access === 'defer') return false;
         if (access === 'revoked') {
           this.store.deleteSchedules(item.owner, [item.id]);
           this.log.info('schedule.discarded', {
@@ -243,10 +232,10 @@ export class PersonalService {
             scheduleId: item.id,
             reason: 'access_revoked',
           });
-          return 'done' as const;
+          return false;
         }
         const sent = await this.sendAndStore(item.targetChatId, item.text, async () => this.auth.isConnected());
-        if (sent.status !== 'sent') return 'defer' as const;
+        if (sent.status !== 'sent') return false;
         this.store.deleteSchedules(item.owner, [item.id]);
         this.log.info('schedule.sent', {
           owner: item.owner,
@@ -255,21 +244,9 @@ export class PersonalService {
           waId: sent.waId,
           scheduleText: item.text,
         });
-        return 'done' as const;
+        return false;
       });
-      if (outcome === 'stop') return;
-      if (outcome === 'defer') deferredOwners.add(item.owner);
-    }
-
-    if (this.isStopping() || !this.auth.isConnected()) return;
-    const local = this.localClock.parts(this.clock.now());
-    if (local.weekday !== 'Mon' || local.hour < 9) return;
-    for (const owner of this.auth.personalScopes()) {
-      if (deferredOwners.has(owner)) continue;
-      const kvKey = `schedule_compact_date:${owner}`;
-      if (this.store.getKv(kvKey) === local.date) continue;
-      this.store.compactSchedules(owner);
-      this.store.setKv(kvKey, local.date);
+      if (stopped) return;
     }
   }
 }

@@ -731,10 +731,10 @@ export class ICEstenteEngine {
           null;
 
     const scheduleTargets: ScheduleTarget[] | undefined =
-      privatePersonal && !msg.isForwarded && (msg.kind === 'text' || msg.kind === 'audio') && memoryScope
+      privatePersonal && !msg.isForwarded && (msg.kind === 'text' || msg.kind === 'audio')
         ? [
             { chatId: msg.chatId, type: 'direct', name: requesterName ?? (accessScope === 'ice' ? 'ICE' : 'DM') },
-            ...eligible.map((g) => ({ chatId: g.id, type: 'group' as const, name: g.name ?? 'grupo sem nome' })),
+            ...eligible.map((g) => ({ chatId: g.id, type: 'group' as const, name: eligibleGroups.get(g.id)! })),
           ]
         : undefined;
 
@@ -764,9 +764,9 @@ export class ICEstenteEngine {
     }
 
     let registeredSchedule = null;
-    if (scheduleTargets && finalOut.scheduledMessage && !finalOut.truncated && memoryScope) {
+    if (scheduleTargets && finalOut.scheduledMessage && !finalOut.truncated) {
       const reg = await this.personal.tryRegisterScheduleFromModel({
-        owner: memoryScope,
+        owner: personalScope!,
         chatId: msg.chatId,
         spec: finalOut.scheduledMessage,
         eligibleTargets: scheduleTargets,
@@ -953,7 +953,7 @@ export class ICEstenteEngine {
     work: PaidWork;
   }): Promise<
     | { ok: true; output: RespondOutput }
-    | { ok: false; kind: 'unauthorized' | 'config_error' | 'llm_failed'; status: 'denied' | 'failed'; reason: string }
+    | { ok: false; kind: 'unauthorized' | 'llm_failed'; status: 'denied' | 'failed'; reason: string }
     | { ok: false; kind: 'budget_denied'; status: 'denied'; reason: BudgetDenyReason }
   > {
     const { msg, ctx, scheduleTargets, allowFile } = input;
@@ -1003,7 +1003,6 @@ export class ICEstenteEngine {
 
       if (!step.ok) {
         if (step.kind === 'unauthorized') return { ok: false, kind: 'unauthorized', status: 'denied', reason: this.unauthorizedReason() };
-        if (step.kind === 'config_error') return { ok: false, kind: 'config_error', status: 'failed', reason: step.reason };
         if (step.kind === 'budget_denied') return { ok: false, kind: 'budget_denied', status: 'denied', reason: step.reason };
 
         this.log.warn('request.llm_error', { requestId: input.requestId, attempt, retryable: step.retryable, possiblyBilled: step.possiblyBilled, error: step.error });
