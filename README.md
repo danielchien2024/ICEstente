@@ -1,68 +1,46 @@
 # ICEstente
 
-O **ICEstente** interpreta conversas em português brasileiro e chinês simplificado no WhatsApp. Traduz, explica nuances, transcreve áudios, lê imagens e documentos sob demanda, gera planilhas e documentos (`.xlsx`, `.csv` e `.docx`) sob pedido, acompanha decisões, prazos e relações de trabalho, registra reações de feedback (`👍`/`👎`) e oferece tarefas (`/t`, `/ok`) e mensagens agendadas (`/s`, `/sx` e agendamento natural) nos DMs de Admin e ICE. O nome visível é configurável.
+**A bilingual conversational interpreter and executive assistant for Brazil ⇄ China operations on WhatsApp.**
 
-## Como usar
+Cross-border teams running business between Brazil and China live inside WhatsApp — juggling fast-moving groups with customs brokers, suppliers, lawyers, accountants, and partners across Portuguese and Mandarin, long voice notes, invoices, contracts, spreadsheets, and an 11-hour time-zone gap. Generic translators miss context, distort numbers or commercial terms, and lose track of what was actually agreed days earlier.
 
-Em um grupo autorizado, o assistente envia automaticamente uma apresentação curta em português ao ser adicionado. Para interagir, mencione o assistente ou responda a uma mensagem dele. Uma menção isolada explica ou traduz a mensagem citada ou a fala anterior relevante. Figurinhas são ignoradas.
+**ICEstente** sits quietly inside those WhatsApp conversations, remembers the working context, and steps in only when called.
 
-| Pedido | Exemplo no grupo |
-| --- | --- |
-| Explicar ou traduzir no contexto | `@ICEstente` (sozinho ou respondendo a uma mensagem/áudio/mídia) |
-| Pedir tradução, tirar dúvida ou continuar | `@ICEstente traduza para chinês`, `@ICEstente qual foi o prazo confirmado?` ou responder a uma mensagem do assistente |
-| Gerar planilha / documento | `@ICEstente gera uma planilha com os custos dos embarques` (`.xlsx`, `.csv` sob pedido ou `.docx`) |
-| Ver orientações de uso do grupo | `@ICEstente help` ou `@ICEstente /help` (sem custo de IA) |
+## How It Works in Practice
 
-No privado, os autorizadores podem escrever, falar ou encaminhar mensagens sem menção (não há comando `help` no privado). Um texto encaminhado sozinho pede tradução direta; uma sequência de encaminhamentos próximos recebe uma explicação conjunta. No DM de ICE, interações e avisos sem idioma definido por texto próprio usam chinês simplificado como padrão; nos demais autorizadores vale `DM_DEFAULT_LANG`.
+### Working Groups
+- **Context-aware interpretation (`pt-BR ⇄ zh-Hans`):** stays completely silent during normal traffic and responds only when mentioned or replied to. Explains messages, replies, and voice notes in the opposite language while preserving deadlines, commercial conditions, currencies, Chinese numeric units (`万` / `亿`), and technical codes.
+- **Voice notes without friction:** transcribes Portuguese and Mandarin audio (including code-switching) automatically once and reuses the transcript across follow-up questions and history lookups.
+- **Strict group boundaries:** every group's memory and answers stay confined to that group alone.
 
-**Consultas entre grupos, tarefas e agendamentos no privado:**
-- **ICE** (`ICE_ID`) consulta todos os grupos autorizados em que está presente (ex.: “帮我看看 Deborah 说什么”).
-- **Admin** (`ADMIN_NUMBERS`) unifica seus números/LIDs com memória pessoal compartilhada entre seus DMs e consulta grupos ativos com co-presença `Admin ∩ ICE`.
-- Nos DMs de Admin e ICE (com filas independentes por titular), `/t`, `/t <texto>` e `/ok <id...>` gerenciam tarefas abertas a 0 tokens (com lembrete útil às 09h e compactação às segundas), e `/s`, `/sx <id...>` ou pedidos naturais por texto/voz agendam envios futuros para o próprio DM ou grupos elegíveis (padrão às `09:00` da próxima abertura útil quando sem horário exato).
-- Cada grupo recebe respostas restritas ao contexto do próprio grupo. Reações `👍`/`👎` em mensagens do assistente são registradas passivamente sem gerar resposta.
+### On-Demand File Reading & Generation
+- **Reads real business documents on demand:** opens images (`JPG`, `PNG`, `WEBP`) and documents (`PDF`, `DOCX`, `DOC`, `XLSX`, `XLS`, `CSV`, `TXT`) only when needed — including finding and opening relevant recent attachments automatically when someone asks a question about them.
+- **Delivers ready-to-use files in WhatsApp:** generates clean, formatted Excel workbooks (`.xlsx`), `.csv` exports (when explicitly requested), and Word documents (`.docx`) directly from conversation data or focused source documents.
 
-## Preparação local
+### Private Executive Assistant (Direct Messages)
+- **Instant handling of forwards:** forward a single message for direct translation, or forward a burst of messages and voice notes to get one consolidated explanation.
+- **Cross-group visibility:** executives can ask in private about updates, decisions, or commitments across any active group they belong to — without digging through dozens of threads.
+- **Personal tasks & weekday reminders:** track open action items privately with zero AI cost, automatically kept visible as read-only context during private queries and delivered in a clean weekday morning summary.
+- **Time-zone-aware scheduling:** schedule messages to yourself or to eligible working groups in natural language (text or voice), automatically defaulting to the next business-day opening (`09:00` local time) when no exact hour is specified.
 
-Use Node.js 26 ou superior e execute os comandos na raiz do projeto. A instalação baixa as dependências. Os testes usam SQLite temporário e adaptadores simulados.
+### Privacy, Access Governance & Cost Control
+- **Presence-based authorization:** a group stays active only while an authorized principal is present; if authorization is lost or uncertain, the assistant stops immediately and can leave unauthorized groups after reconfirmation.
+- **Scoped memory isolation:** private lookups never cross unauthorized boundaries, never leak messages from periods when a principal was absent, and separate each executive's personal workspace.
+- **Predictable spend & content-free logs:** every AI step runs under a configurable monthly budget cap, routine operations (authorization, commands, reminders, schedules, feedback reactions) consume zero AI tokens, and production logs omit message bodies, transcripts, and file names by default.
 
-```sh
-npm ci
-npm test
-npm run typecheck
-```
+---
 
-Crie `.env` a partir de [`.env.example`](.env.example) somente na primeira instalação. O ambiente do processo tem precedência. Mantenha as credenciais fora do Git e do armazenamento sincronizado.
+## Engineering Overview
 
-- `AUTHORIZED_NUMBERS` aceita telefones com DDI ou LIDs separados por vírgulas. Confira os identificadores reconhecidos pelo WhatsApp. Uma lista vazia impede o atendimento e pode provocar saídas de grupos.
-- `ICE_ID` identifica uma única conta estável dessa lista para memória pessoal, consultas entre grupos, tarefas e agendamentos de ICE. `ADMIN_NUMBERS` (opcional, subconjunto disjunto de `ICE_ID`) habilita a identidade unificada do Admin.
-- `GEMINI_API_KEY` habilita os recursos de IA. `MONTHLY_BUDGET_USD` define o teto mensal em dólares (padrão `100`; `0` registra gastos sem bloquear). `TIMEZONE` define o horário das mensagens, notas, lembretes e agendamentos. `DM_DEFAULT_LANG` define o idioma padrão no privado para autorizadores fora de ICE (`pt` ou `zh`).
-- `AUDIO_TRANSCRIPTION` aceita `eager` para transcrever ao receber, `lazy` sob demanda ou `off`. O limite padrão é 600 segundos. Imagens (`jpeg`, `png`, `webp` até 6 MB) e documentos (`.pdf`, `.docx`, `.doc`, `.xlsx`, `.xls`, `.csv`, `.txt` até 12 MB) são lidos sob demanda (0 download passivo na chegada), e arquivos `.xlsx`, `.csv` e `.docx` (até 1 MB) são gerados sob pedido no WhatsApp sem armazenar bytes binários no banco. `FORWARD_BATCH_WINDOW_MS` agrupa encaminhamentos por 2,5 segundos por padrão. Zero desativa o agrupamento temporal.
+Designed as a lean, resilient, single-process production system built for minimal operational overhead and strict data isolation:
 
-## Hospedagem contínua
+- **Runtime & architecture:** Node.js ≥ 26 running native ESM TypeScript (`erasableSyntaxOnly`, zero build step) with a pure, I/O-free domain layer (`src/domain`) decoupled from WhatsApp (Baileys v7) and Gemini (`@google/genai`) through explicit ports (`src/app/ports.ts`).
+- **Embedded persistence & bilingual retrieval:** three isolated `node:sqlite` databases (clean v1 conversation schema with zero triggers, dedicated WhatsApp Signal/session store, and an exclusively locked micro-dollar financial ledger) paired with accent-insensitive Portuguese + Han unigram/bigram FTS5 search, selective token-budgeted retrieval, and incremental LLM memory consolidation with mandatory source-ID traceability.
+- **Zero-dependency document pipeline & media guards:** streaming size-bounded downloads, concurrency-capped on-demand extraction (`gemini-4-neon`) with `kind`-scoped SHA-256 deduplication, and native in-memory `.xlsx`/`.csv`/`.docx` assembly built directly on `node:zlib` (zero binary persistence in SQLite, CSV formula-injection neutralization).
+- **Financial & operational discipline:** preventive budget reservation/settlement (`callPaid`), automatic log redaction and technical error sanitization, 100% offline deterministic `node:test` suite using fakes and real SQLite, and continuous single-VM Google Cloud hosting (`e2-micro`, IPv6-first, `systemd` hardening, online SQLite snapshots uploaded with MD5 checksums to Cloud Storage, and Cloud Monitoring health heartbeats).
 
-O [guia de implantação](deploy/README.md) cobre provisionamento no Google Cloud, transferência segura, backup, alertas, atualizações e reversão. Uma única VM mantém a sessão e os bancos SQLite mesmo com o computador de origem desligado. O serviço lê o `.env` da VM. Confira os [critérios permanentes de operação](ROADMAP.md) antes de alterar parâmetros em produção.
-
-## Operação local
-
-Use um número dedicado e informe os participantes sobre o armazenamento e o processamento pelo Gemini. A integração não oficial com Baileys envolve risco de bloqueio da conta.
-
-1. Antes de conectar, confira `UNAUTHORIZED_GROUP_ACTION` e `REJECT_CALLS`. Por padrão o bot sai de grupos sem autorizador após reconfirmação e tenta recusar chamadas.
-2. Com autorização para operação real, use `npm run start:shadow`. No primeiro acesso, leia o QR do terminal com o WhatsApp ou configure `WA_PAIRING_NUMBER` para parear por código. Proteja o QR e o código como credenciais.
-3. Confira `shadowMode=true` em `startup.ready` e `wa.connected`. **A sombra suprime o envio de mensagens. Conexão, saídas de grupos, recusa de chamadas, gravações e custos continuam reais.** O limite mensal configurado em `MONTHLY_BUDGET_USD` (padrão US$ 100; `0` registra sem bloquear) controla novas admissões. Trabalhos já admitidos podem elevar o gasto acima desse valor.
-4. `npm start` respeita `WA_SHADOW_MODE`, cujo padrão é `true`. Use `false` somente quando o envio estiver aprovado. Encerre com Ctrl+C antes de reiniciar. Execute uma instância por diretório de dados.
-
-Os logs JSON omitem o conteúdo por padrão. Para inspeção local autorizada, `LOG_MESSAGE_CONTENT=true` inclui textos, respostas e transcrições. Desative após o teste. A opção `--reset-session` apaga o pareamento salvo e exige nova autenticação. Reserve-a para recuperação de uma sessão inválida.
-
-## Dados e continuidade
-
-`DATA_DIR` aponta para o diretório local. Os padrões são `%LOCALAPPDATA%\ICEstente` no Windows, `$XDG_DATA_HOME/icestente` ou `~/.local/share/icestente` no Linux e `~/Library/Application Support/ICEstente` no macOS.
-
-| Arquivo | Conteúdo a proteger |
-| --- | --- |
-| `icestente.db` | Conversas, transcrições, extrações, identidades, solicitações, reações, tarefas, agendamentos, notas e fontes |
-| `budget.db` | Histórico financeiro e reservas. Necessário para preservar o saldo ao reinstalar ou trocar de diretório |
-| `wa-session.db` | Credenciais e chaves do WhatsApp para reutilizar o pareamento |
-
-Faça cópias consistentes com o processo encerrado, incluindo arquivos auxiliares do SQLite que ainda existam. Proteja também o `.env`.
-
-Consulte a [arquitetura](ARCHITECTURE.md) e os [critérios permanentes de operação](ROADMAP.md). Projeto privado (`UNLICENSED`). Atribuição e licença do WispBot em [avisos de terceiros](THIRD_PARTY_NOTICES.md).
+### Project Documentation
+- [Architecture & ADRs](ARCHITECTURE.md)
+- [Production Vision & Permanent Criteria](ROADMAP.md)
+- [Cloud Operations & Deployment Guide](deploy/README.md)
+- [Third-Party Notices](THIRD_PARTY_NOTICES.md)
