@@ -30,8 +30,6 @@ class FakeSocket implements BaileysSocketLike {
   readonly sent: Array<{ jid: string; text: string }> = [];
   readonly sentDocs: Array<{ jid: string; fileName: string; bytes: number; caption?: string }> = [];
   readonly groups = new Map<string, GroupMetadata>();
-  readonly rejectedCalls: string[] = [];
-  pairingRequestedFor: string | null = null;
 
   ev = {
     on: <K extends keyof BaileysEventMap>(event: K, fn: (arg: BaileysEventMap[K]) => void) => {
@@ -59,8 +57,8 @@ class FakeSocket implements BaileysSocketLike {
     return m;
   }
   async groupLeave() {}
-  async rejectCall(id: string) { this.rejectedCalls.push(id); }
-  async requestPairingCode(p: string) { this.pairingRequestedFor = p; return '12345678'; }
+  async rejectCall() {}
+  async requestPairingCode() { return '12345678'; }
   async updateMediaMessage(m: WAMessage) { return m; }
 }
 
@@ -191,7 +189,7 @@ describe('WhatsApp adapter (Baileys v7 offline)', () => {
       assert.equal(await h.socketCfg?.getMessage?.({ remoteJid: g, id: 'human_1', fromMe: true }), undefined);
       h.sock.emit('messages.reaction', [{ key: { remoteJid: g, id: introWaId }, reaction: { text: '👍', key: { participant: '500@lid' }, senderTimestampMs: start + 1000 } } as never]);
       await h.settle();
-      assert.equal(h.store.listReactions().length, 1);
+      assert.equal(h.store.db.prepare('SELECT COUNT(*) AS c FROM reactions').get()!.c, 1);
 
       // Streamed media exceeding 6 MB aborts immediately without buffering whole file.
       h.sock.emit('messages.upsert', {
@@ -213,7 +211,8 @@ describe('WhatsApp adapter (Baileys v7 offline)', () => {
       // loggedOut halts and invalidates authorization.
       h.sock.emit('connection.update', { connection: 'close', lastDisconnect: { date: new Date(start), error: Object.assign(new Error('loggedOut'), { output: { statusCode: DisconnectReason.loggedOut } }) } });
       await h.settle();
-      assert.equal(h.wa.getPhase(), 'logged_out');
+      assert.equal(h.wa.isConnected(), false);
+      assert.ok(h.sink.entries().some((e) => e.event === 'wa.session_invalid'));
       assert.equal(await h.engine.auth.isChatAuthorized(g), false);
     } finally {
       await h.close();

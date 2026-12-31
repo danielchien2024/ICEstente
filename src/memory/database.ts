@@ -99,16 +99,6 @@ CREATE TABLE reactions (
   PRIMARY KEY (message_id, participant_id)
 );
 
--- Open per-principal tasks for Admin (unified) and ICE DMs (deleted on completion).
-CREATE TABLE tasks (
-  owner TEXT NOT NULL,
-  id INTEGER NOT NULL,
-  chat_id TEXT NOT NULL REFERENCES chats(id),
-  text TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  PRIMARY KEY (owner, id)
-);
-
 -- Pending per-principal scheduled messages (deleted on send, cancel, or confirmed access loss).
 CREATE TABLE scheduled_messages (
   owner TEXT NOT NULL,

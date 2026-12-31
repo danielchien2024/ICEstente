@@ -1,38 +1,38 @@
-# AGENTS.md — Instruções para agentes de IA neste repositório
+# AGENTS.md — Instructions for AI Agents in This Repository
 
-## Contexto
-ICEstente: intérprete conversacional bilíngue pt-BR ⇄ zh-Hans com memória contextual para grupos e DMs do WhatsApp. Leia [ARCHITECTURE.md](ARCHITECTURE.md) (decisões ADR) e [ROADMAP.md](ROADMAP.md) (visão de produção e critérios permanentes) antes de qualquer alteração.
+## Context
+ICEstente is a bilingual (`pt-BR ⇄ zh-Hans`) conversational interpreter with contextual memory for WhatsApp groups and direct messages. Read [ARCHITECTURE.md](ARCHITECTURE.md) (ADR decisions) before making any changes.
 
-## Regras invioláveis
-1. **Não publicar** (`git push`, PRs, releases) sem autorização explícita do proprietário.
-2. **Não modificar** `..\wispbot`. Ela serve apenas como referência de leitura.
-3. **Não usar APIs pagas, não provisionar nuvem e não conectar o WhatsApp** sem autorização explícita.
-4. **Nunca** pedir, gravar ou registrar em log credenciais reais. Segredos ficam só em `.env` (ignorado pelo Git).
-5. Não adicionar dependências sem justificativa no PR ou commit. Prefira as APIs nativas do Node (`node:sqlite`, `node:test`, `node:zlib`, `fetch`).
-6. Não usar `child_process`, autoatualização nem servidor HTTP/painel web sem uma ADR aprovada.
-7. Código portado do WispBot ou de qualquer terceiro deve: (a) levar um cabeçalho de atribuição no arquivo; (b) ser registrado em [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+## Inviolable Rules
+1. **Never publish** (`git push`, PRs, releases) without explicit authorization from the owner.
+2. **Never modify** `..\wispbot`. It serves strictly as a read-only reference.
+3. **Never call paid APIs, provision cloud resources, or connect WhatsApp** without explicit authorization.
+4. **Never** request, write, or log real credentials. Secrets live exclusively in `.env` (Git-ignored).
+5. Do not add dependencies without explicit justification in the PR or commit. Prefer native Node APIs (`node:sqlite`, `node:test`, `node:zlib`, `fetch`).
+6. Do not use `child_process`, self-update mechanisms, or an HTTP server/web panel without an approved ADR.
+7. Code ported from WispBot or any third party must: (a) carry an attribution header in the file; (b) be recorded in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-## Convenções
-- **Runtime:** Node.js ≥ 26, ESM, TypeScript executado nativamente. Só sintaxe *apagável*: sem `enum`, `namespace`, parameter properties ou decorators. Imports relativos com extensão `.ts`.
-- **Arquitetura:** `src/domain` é código puro, sem I/O e sem imports de `src/app`. Persistência e recuperação em `src/memory`, controle de gastos e wrapper de chamadas pagas em `src/budget.ts`, portas e casos de uso em `src/app`, logger e utilitários CLI da VM em `src/ops`. Adaptadores externos (`whatsapp/`, `ai/`) implementam apenas as portas de `src/app/ports.ts`.
-- **Idioma:** código, identificadores e commits em inglês; documentação e textos para o usuário em pt-BR (e respostas bilíngues pt-BR/zh-Hans quando aplicável).
-- **Commits:** Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`…), pequenos e focados.
-- **Testes:** `node:test` em `test/**/*.test.ts`, determinísticos com fakes, sem rede e sem esperas por tempo fixo. Mantenha a suíte enxuta: foque em comportamento observável e riscos críticos, reutilize helpers e evite cenários repetitivos ou acoplados a detalhes internos/textos literais de prompt.
-- **Logs:** JSON estruturado; **nunca** registrar o conteúdo das mensagens, legendas, nomes de arquivo, extrações, transcrições, tarefas ou agendamentos, exceto com `LOG_MESSAGE_CONTENT=true`.
-- **Dados:** tudo em `DATA_DIR` (padrão `%LOCALAPPDATA%\ICEstente` no Windows e `~/.local/share/icestente` no Linux), fora do Git e do OneDrive. Notas permanentes do revisor ficam versionadas em [docs/revisor.md](docs/revisor.md); `.scratch/` é estritamente para arquivos temporários ignorados pelo Git.
+## Conventions
+- **Runtime:** Node.js ≥ 26, ESM, native TypeScript execution. Use *erasable* syntax only: no `enum`, `namespace`, parameter properties, or decorators. Relative imports must include the `.ts` extension.
+- **Architecture:** `src/domain` is pure code with zero I/O and zero imports from `src/app`. Persistence and retrieval live in `src/memory`, spend tracking and the paid-call wrapper in `src/budget.ts`, ports and use cases in `src/app`, and the logger plus VM CLI utilities in `src/ops`. External adapters (`whatsapp/`, `ai/`) implement only the ports defined in `src/app/ports.ts`.
+- **Language:** code, identifiers, commits, and repository `.md` documentation in English; AI prompts and user-facing WhatsApp messages in `pt-BR` / `zh-Hans` as applicable.
+- **Commits:** Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`…), small and focused.
+- **Tests:** `node:test` in `test/**/*.test.ts`, deterministic with fakes, zero network access, and no fixed-time sleeps. Keep the suite lean: focus on observable behavior and critical risks, reuse helpers, and avoid repetitive scenarios or coupling to internal details/literal prompt text.
+- **Logs:** structured JSON; **never** log message bodies, captions, file names, extracts, transcripts, or scheduled message text unless `LOG_MESSAGE_CONTENT=true`.
+- **Data:** keep all runtime data in `DATA_DIR` (default `%LOCALAPPDATA%\ICEstente` on Windows and `~/.local/share/icestente` on Linux), outside Git and OneDrive. Permanent reviewer rules are versioned in [docs/revisor.md](docs/revisor.md); `.scratch/` is strictly for Git-ignored temporary files.
 
-## Comandos
+## Commands
 ```powershell
-npm test              # testes automatizados (100% offline)
+npm test              # automated tests (100% offline)
 npm run typecheck     # tsc --noEmit
 ```
 
-## Economia de tokens e segurança
-- Autorização por presença, detecção de gatilhos, ajuda em grupo, reações, tarefas (`/t`, `/ok`), agendamentos (`/s`, `/sx`, disparos) e lembretes são 100% determinísticos (0 chamadas de IA).
-- Toda chamada de IA passa pelo `BudgetLedger` em `src/budget.ts` com reserva preventiva. A primeira chamada deve caber no saldo mensal configurado em `MONTHLY_BUDGET_USD` (padrão US$ 100; `0` registra sem bloquear). Cada consolidação requer admissão própria.
-- Mídias suportadas são processadas uma única vez sob limites estritos de tamanho/memória e reutilizadas por hash SHA-256 escopado por tipo (`kind`), sem vazar metadados entre conversas. `media_ref` é descartado após concluir ou em falha definitiva, e preservado apenas em falhas transitórias.
-- Envie ao modelo apenas o contexto recuperado seletivamente sob orçamento de tokens, nunca o histórico inteiro.
-- Agentes: leia arquivos de forma direcionada (sem reler documentos grandes sem necessidade) e entregue respostas finais curtas, diretas e proporcionais à mudança.
+## Token Economy & Security
+- Presence-based authorization, trigger detection, group help, feedback reactions, and scheduled message commands/dispatches (`/s`, `/sx`, due dispatches) are 100% deterministic (0 AI calls).
+- Every AI call goes through `BudgetLedger` in `src/budget.ts` with preventive reservation. The first call must fit within the monthly allowance configured in `MONTHLY_BUDGET_USD` (default US$ 100; `0` tracks without blocking). Each memory consolidation requires its own admission.
+- Supported media is processed once under strict size/memory caps and reused by `kind`-scoped SHA-256 hash without leaking metadata across chats. `media_ref` is cleared upon completion or permanent failure and retained only for transient failures.
+- Send only selectively retrieved context under the token budget to the model — never full chat history.
+- Agents: read files selectively (avoid rereading large documents unnecessarily) and deliver concise, direct final responses proportional to the change.
 
-## Definição de pronto
-Testes e typecheck passando, critérios permanentes atendidos, documentação atualizada (ADR, se houver decisão nova) e nenhum segredo no diff.
+## Definition of Done
+Tests and typecheck passing, architectural invariants satisfied, documentation updated (including ADR for any new decision), and zero secrets in the diff.

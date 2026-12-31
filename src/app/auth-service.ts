@@ -78,13 +78,11 @@ export class AuthService {
 
   /** Resolves the personal memory/command owner scope for an ICE or Admin DM (null for other chats/senders). */
   personalDirectScope(chatId: string, senderId = chatId): string | null {
-    if (this.isIce({ jid: senderId }) && this.isIce({ jid: chatId })) {
-      return this.iceMemoryScope ?? null;
-    }
-    if (this.isAdmin({ jid: senderId }) && this.isAdmin({ jid: chatId })) {
-      return this.adminMemoryScope ?? null;
-    }
-    return null;
+    const senderRole = this.participantRole({ jid: senderId });
+    if (senderRole === 'member') return null;
+    const chatRole = senderId === chatId ? senderRole : this.participantRole({ jid: chatId });
+    if (senderRole !== chatRole) return null;
+    return senderRole === 'ice' ? (this.iceMemoryScope ?? null) : (this.adminMemoryScope ?? null);
   }
 
   /** Verifies that `chatId` is an active authorized DM belonging to `scope`. */
@@ -92,12 +90,10 @@ export class AuthService {
     return this.personalDirectScope(chatId) === scope && (await this.isChatAuthorized(chatId));
   }
 
-  private matchesConfigured(ref: PersonRef, entries: ReadonlySet<string>): boolean {
+  private matchesResolved(resolved: ResolvedIdentity, lid: string | null, entries: ReadonlySet<string>): boolean {
     if (entries.size === 0) return false;
-    const resolved = this.store.resolve(ref);
-    const ids = refIds(ref);
     if (isAuthorizer({ jid: resolved.jid, phone: resolved.phone }, entries)) return true;
-    if (ids.lid && entries.has(ids.lid)) return true;
+    if (lid && entries.has(lid)) return true;
     for (const entry of entries) {
       const target = this.store.resolve({ jid: entry.includes('@') ? entry : phoneJid(entry) });
       if (resolved.jid === target.jid || resolved.personId === target.personId) return true;
@@ -106,12 +102,13 @@ export class AuthService {
   }
 
   isIce(ref: PersonRef): boolean {
-    return this.matchesConfigured(ref, this.iceEntries);
+    if (this.iceEntries.size === 0) return false;
+    return this.matchesResolved(this.store.resolve(ref), refIds(ref).lid, this.iceEntries);
   }
 
   /** Unified Admin identity (all configured ADMIN_NUMBERS/LIDs, strictly distinct from ICE). */
   isAdmin(ref: PersonRef): boolean {
-    return this.config.admins.size > 0 && !this.isIce(ref) && this.matchesConfigured(ref, this.config.admins);
+    return this.participantRole(ref) === 'admin';
   }
 
   /** Validates whether `owner` may still dispatch a scheduled message to `targetChatId`. */
@@ -135,8 +132,11 @@ export class AuthService {
   }
 
   participantRole(ref: PersonRef): ParticipantRole {
-    if (this.isIce(ref)) return 'ice';
-    if (this.isAdmin(ref)) return 'admin';
+    if (this.iceEntries.size === 0 && this.config.admins.size === 0) return 'member';
+    const resolved = this.store.resolve(ref);
+    const lid = refIds(ref).lid;
+    if (this.matchesResolved(resolved, lid, this.iceEntries)) return 'ice';
+    if (this.matchesResolved(resolved, lid, this.config.admins)) return 'admin';
     return 'member';
   }
 
@@ -144,7 +144,7 @@ export class AuthService {
   adminDirectChatIds(currentChatId?: string): string[] {
     const ids = new Set<string>();
     if (currentChatId && this.isAdmin({ jid: currentChatId })) ids.add(currentChatId);
-    for (const chat of this.store.listDirectChats(['active'])) {
+    for (const chat of this.store.listChats('direct', ['active'])) {
       if (this.isAdmin({ jid: chat.id })) ids.add(chat.id);
     }
     return [...ids];
@@ -167,7 +167,7 @@ export class AuthService {
   async accessibleGroups(scope: AccessScope): Promise<ChatRow[]> {
     if (scope === 'local' || !this.config.iceId) return [];
     if (scope === 'admin' && this.config.admins.size === 0) return [];
-    const groups = this.store.listGroups(['active']);
+    const groups = this.store.listChats('group', ['active']);
     const confirmed = await Promise.all(groups.map((g) => this.confirmScopedGroup(g.id, scope)));
     return groups.filter((_, i) => confirmed[i]);
   }
@@ -266,7 +266,7 @@ export class AuthService {
   }
 
   /** Checks whether a group is still authorized, awaiting any in-flight evaluation first. */
-  async isGroupActive(chatId: string): Promise<boolean> {
+  private async isGroupActive(chatId: string): Promise<boolean> {
     if (!this.isConnected()) return false;
     await this.inFlightEval.get(chatId);
     if (!this.isConnected()) return false;
@@ -338,7 +338,7 @@ export class AuthService {
   async onReconnect(): Promise<void> {
     for (const s of this.transient.values()) s.added.clear();
     this.store.invalidateActiveGroups();
-    for (const g of this.store.listGroups(['active', 'suspended', 'pending_leave', 'unknown'])) {
+    for (const g of this.store.listChats('group', ['active', 'suspended', 'pending_leave', 'unknown'])) {
       if (!this.isConnected()) return;
       await this.evaluateGroup(g.id, { trigger: 'reconnect' });
     }
@@ -349,7 +349,7 @@ export class AuthService {
     const now = this.clock.now();
     const left: string[] = [];
 
-    for (const g of this.store.listGroups(['pending_leave'])) {
+    for (const g of this.store.listChats('group', ['pending_leave'])) {
       if (g.leaveAfter === null || g.leaveAfter > now) continue;
       const rechecked = await this.evaluateGroup(g.id, { ignoreTransientOverrides: true, trigger: 'pending_leave_confirm' });
       if (rechecked !== 'pending_leave') continue;

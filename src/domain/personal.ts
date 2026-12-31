@@ -1,23 +1,10 @@
-import { isWeekday, nextBusinessOpening, type LocalClock, type LocalTimeParts } from './local-clock.ts';
+import { isWeekday, nextBusinessOpening, type LocalClock } from './local-clock.ts';
 import { parseHashIdList } from './text.ts';
 import type { ChatType, Lang } from './types.ts';
 
-/** Pure domain rules, parsers, and formatters for Admin and ICE personal tasks & scheduled messages (0 I/O). */
+/** Pure domain rules, parsers, and formatters for Admin and ICE personal scheduled messages (0 I/O). */
 
-type TaskCommand =
-  | { kind: 'list' }
-  | { kind: 'add'; text: string }
-  | { kind: 'done'; ids: number[] };
-
-export interface StoredTask {
-  owner: string;
-  id: number;
-  chatId: string;
-  text: string;
-  createdAt: number;
-}
-
-type ScheduleCommand =
+export type ScheduleCommand =
   | { kind: 'list' }
   | { kind: 'cancel'; ids: number[] };
 
@@ -42,30 +29,7 @@ export interface StoredSchedule {
   sendAt: number;
 }
 
-export type PersonalCommand =
-  | { domain: 'task'; cmd: TaskCommand }
-  | { domain: 'schedule'; cmd: ScheduleCommand };
-
-/** Deterministic, case-insensitive parser for `/t`, `/t <text>`, `/ok <id...>`, `/s`, and `/sx <id...>` (0 AI calls). */
-export function parsePersonalCommand(raw: string | null | undefined): PersonalCommand | null {
-  const task = parseTaskCommand(raw);
-  if (task) return { domain: 'task', cmd: task };
-  const schedule = parseScheduleCommand(raw);
-  return schedule ? { domain: 'schedule', cmd: schedule } : null;
-}
-
-export function parseTaskCommand(raw: string | null | undefined): TaskCommand | null {
-  const text = raw?.trim();
-  if (!text) return null;
-  if (/^\/t$/i.test(text)) return { kind: 'list' };
-
-  const addMatch = /^\/t\s+([\s\S]+)$/i.exec(text);
-  if (addMatch) return { kind: 'add', text: addMatch[1]!.replace(/\s+/g, ' ').trim() };
-
-  const okMatch = /^\/ok(?:\s+([\s\S]*))?$/i.exec(text);
-  return okMatch ? { kind: 'done', ids: parseHashIdList(okMatch[1] ?? '') } : null;
-}
-
+/** Deterministic, case-insensitive parser for `/s` and `/sx <id...>` (0 AI calls). */
 export function parseScheduleCommand(raw: string | null | undefined): ScheduleCommand | null {
   const text = raw?.trim();
   if (!text) return null;
@@ -85,20 +49,6 @@ export function parseScheduleSpec(raw: unknown): ScheduleSpec | null {
   const sendAt = typeof rawSendAt === 'string' && rawSendAt.trim() ? rawSendAt.trim() : null;
   if (!targetChatId || !text) return null;
   return { targetChatId, text, sendAt };
-}
-
-export function isCreatedBeforeLocalNine(created: LocalTimeParts, todayDate: string): boolean {
-  return created.date < todayDate || (created.date === todayDate && created.hour < 9);
-}
-
-export function pickMostRecentTaskChatId(tasks: readonly StoredTask[]): string | null {
-  let latest: StoredTask | null = null;
-  for (const t of tasks) {
-    if (!latest || t.createdAt > latest.createdAt || (t.createdAt === latest.createdAt && t.id > latest.id)) {
-      latest = t;
-    }
-  }
-  return latest?.chatId ?? null;
 }
 
 /**
@@ -134,67 +84,6 @@ export function resolveScheduleSendAt(rawSendAt: string | null, nowMs: number, c
   return null;
 }
 
-function formatIdMutation(
-  done: readonly number[],
-  missing: readonly number[],
-  lang: Lang,
-  labels: {
-    zhMissing: (ids: string) => string;
-    zhDone: (ids: string) => string;
-    ptNoun: [singular: string, plural: string];
-    ptVerb: [singular: string, plural: string];
-    ptMissing: [singular: string, plural: string];
-  },
-): string {
-  const joinIds = (ids: readonly number[]) => ids.map((id) => `#${id}`).join(lang === 'zh' ? '、' : ', ');
-  if (lang === 'zh') {
-    if (done.length === 0) return labels.zhMissing(joinIds(missing));
-    const base = labels.zhDone(joinIds(done));
-    return missing.length > 0 ? `${base} 未找到：${joinIds(missing)}。` : base;
-  }
-  const pick = (pair: [string, string], n: number) => (n === 1 ? pair[0] : pair[1]);
-  if (done.length === 0) {
-    return `${pick(labels.ptNoun, missing.length)} ${joinIds(missing)} ${pick(labels.ptMissing, missing.length)}.`;
-  }
-  const base = `${pick(labels.ptNoun, done.length)} ${joinIds(done)} ${pick(labels.ptVerb, done.length)}.`;
-  if (missing.length === 0) return base;
-  const miss = pick(labels.ptMissing, missing.length);
-  return `${base} ${miss[0]!.toUpperCase()}${miss.slice(1)}: ${joinIds(missing)}.`;
-}
-
-export function formatTasksForPrompt(tasks: readonly StoredTask[]): string[] {
-  return tasks.map((t) => `#${t.id} ${t.text}`);
-}
-
-export function formatTaskList(tasks: readonly StoredTask[], lang: Lang): string {
-  if (tasks.length === 0) return lang === 'zh' ? '目前没有待办事项。' : 'Nenhuma tarefa aberta.';
-  return [lang === 'zh' ? '待办事项：' : 'Tarefas abertas:', ...formatTasksForPrompt(tasks)].join('\n');
-}
-
-export function formatTaskCreated(task: StoredTask, lang: Lang): string {
-  return lang === 'zh' ? `已创建待办 #${task.id}：${task.text}` : `Tarefa #${task.id} criada: ${task.text}`;
-}
-
-export function formatTaskInvalidId(lang: Lang): string {
-  return lang === 'zh'
-    ? '请提供有效的编号，例如：/ok 1 或 /ok 1 3'
-    : 'Informe um ou mais IDs válidos. Ex.: /ok 1 ou /ok 1 3';
-}
-
-export function formatTasksDone(closed: readonly number[], missing: readonly number[], lang: Lang): string {
-  return formatIdMutation(closed, missing, lang, {
-    zhMissing: (ids) => `未找到待办 ${ids}。`,
-    zhDone: (ids) => `待办 ${ids} 已完成。`,
-    ptNoun: ['Tarefa', 'Tarefas'],
-    ptVerb: ['concluída', 'concluídas'],
-    ptMissing: ['não encontrada', 'não encontradas'],
-  });
-}
-
-export function formatTaskReminder(tasks: readonly StoredTask[], lang: Lang): string {
-  return [lang === 'zh' ? '每日提醒 — 待办事项：' : 'Lembrete diário — tarefas abertas:', ...formatTasksForPrompt(tasks)].join('\n');
-}
-
 export function formatScheduleTarget(chatId: string, type: ChatType, name: string | null, lang: Lang): string {
   if (type === 'direct') return lang === 'zh' ? '私聊' : 'Seu privado';
   return name?.trim() || chatId;
@@ -218,13 +107,20 @@ export function formatScheduleInvalidId(lang: Lang): string {
 }
 
 export function formatSchedulesCancelled(deleted: readonly number[], missing: readonly number[], lang: Lang): string {
-  return formatIdMutation(deleted, missing, lang, {
-    zhMissing: (ids) => `未找到定时消息 ${ids}。`,
-    zhDone: (ids) => `已取消定时消息 ${ids}。`,
-    ptNoun: ['Agendamento', 'Agendamentos'],
-    ptVerb: ['cancelado', 'cancelados'],
-    ptMissing: ['não encontrado', 'não encontrados'],
-  });
+  const joinIds = (ids: readonly number[]) => ids.map((id) => `#${id}`).join(lang === 'zh' ? '、' : ', ');
+  if (lang === 'zh') {
+    if (deleted.length === 0) return `未找到定时消息 ${joinIds(missing)}。`;
+    const base = `已取消定时消息 ${joinIds(deleted)}。`;
+    return missing.length > 0 ? `${base} 未找到：${joinIds(missing)}。` : base;
+  }
+  const pick = (singular: string, plural: string, n: number) => (n === 1 ? singular : plural);
+  if (deleted.length === 0) {
+    return `${pick('Agendamento', 'Agendamentos', missing.length)} ${joinIds(missing)} ${pick('não encontrado', 'não encontrados', missing.length)}.`;
+  }
+  const base = `${pick('Agendamento', 'Agendamentos', deleted.length)} ${joinIds(deleted)} ${pick('cancelado', 'cancelados', deleted.length)}.`;
+  if (missing.length === 0) return base;
+  const miss = pick('não encontrado', 'não encontrados', missing.length);
+  return `${base} ${miss[0]!.toUpperCase()}${miss.slice(1)}: ${joinIds(missing)}.`;
 }
 
 export function formatScheduleConfirmation(

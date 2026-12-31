@@ -37,8 +37,8 @@ describe('domain/text & domain/interaction', () => {
     assert.equal(truncate('abcdef', 4), 'abc…');
     assert.deepEqual(parseHashIdList('#2, 1 #2 3'), [2, 1, 3]);
     assert.deepEqual(parseHashIdList('1 abc'), []);
-    assert.equal(resolvePersonalLang({ text: '中文任务', profile: { pt: 5, zh: 0 }, defaultLang: 'pt' }), 'zh');
     assert.equal(resolvePersonalLang({ profile: { pt: 3, zh: 1 }, defaultLang: 'zh' }), 'pt');
+    assert.equal(resolvePersonalLang({ profile: null, fallbackText: '中文定时', defaultLang: 'pt' }), 'zh');
     assert.equal(resolvePersonalLang({ profile: null, defaultLang: 'zh' }), 'zh');
   });
 
@@ -79,7 +79,7 @@ describe('domain/text & domain/interaction', () => {
     // Intro copy stays pt-BR group-focused and shows only *@<bot> help*
     const intro = introReply('ICEstente');
     assert.match(intro, /\*@ICEstente help\*/);
-    assert.equal(/\/help|\/t\b|\/ok\b|\/s\b|\/sx\b/.test(intro), false);
+    assert.equal(/\/help|\/s\b|\/sx\b/.test(intro), false);
 
     // Feedback emojis
     assert.equal(normalizeFeedbackEmoji('👍🏽'), '👍');

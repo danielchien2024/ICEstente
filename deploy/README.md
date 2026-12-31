@@ -1,49 +1,49 @@
-# Operação no Google Cloud
+# Google Cloud Operations Guide
 
-Uma única VM mantém o bot, a sessão, o orçamento e a memória com o computador de origem desligado. Provisionar, instalar e importar deixam o bot parado. A ativação conecta o WhatsApp e pode consumir Gemini. Nunca execute duas instâncias da mesma sessão.
+A single VM hosts the bot, paired WhatsApp session, financial ledger, and contextual memory even when your local workstation is offline. Provisioning, installing, and importing all leave the bot stopped; activation connects WhatsApp and can incur Gemini API usage. Never run two instances of the same WhatsApp session simultaneously.
 
-## Custo e decisão de provisionar
+## Cost Estimate & Provisioning Checklist
 
-A estimativa de infraestrutura é **US$ 0 por mês dentro das franquias disponíveis na conta de faturamento**, independentemente dos créditos promocionais. Confira os relatórios de faturamento de todos os projetos antes de criar recursos. Um projeto dedicado ajuda a separar a infraestrutura do Gemini. Use uma conta de faturamento ativa e configure um [orçamento com alertas de custo real e previsto](https://cloud.google.com/billing/docs/how-to/budgets). A cobrança de [recursos persistentes](https://docs.cloud.google.com/billing/docs/how-to/budgets-spend-caps) pode continuar após um alerta.
+Estimated infrastructure cost is **US$ 0/month within available billing-account free-tier allowances**, independent of promotional credits. Review billing reports across all projects before creating resources. A dedicated project cleanly separates VM infrastructure from Gemini API usage. Use an active billing account and configure a [budget with actual and forecasted cost alerts](https://cloud.google.com/billing/docs/how-to/budgets). Note that [persistent resources](https://docs.cloud.google.com/billing/docs/how-to/budgets-spend-caps) continue accruing charges after an alert fires.
 
-| Recurso | Escolha e limite a conferir |
+| Resource | Choice & Allowance to Verify |
 | --- | --- |
-| [Compute Engine e disco](https://cloud.google.com/free/docs/free-cloud-features) | Uma `e2-micro` regular em `us-east1-b`. A franquia soma as horas do mês em `us-east1`, `us-central1` e `us-west1`. Um único disco de inicialização `pd-standard` de 30 GB consome a cota de 30 GB-mês. O disco permanece se a VM for excluída. |
-| [Rede](https://cloud.google.com/vpc/network-pricing) | IPv6 externo sem tarifa pelo endereço. Planejar até 1 GB/mês de saída elegível da América do Norte, com exclusões para China e Austrália. Medir o tráfego efetivo, inclusive destinos de mídia. IPv4 externo em uso a US$ 0,005/h custaria cerca de US$ 3,65 em 730 h. |
-| [Cloud Storage](https://cloud.google.com/storage/pricing) | Standard regional em `us-east1`, na região da VM. Conferir 5 GB-mês, 5.000 operações A e 50.000 B na [camada gratuita](https://cloud.google.com/free/docs/free-cloud-features). Projetar a ocupação média com cerca de sete cópias diárias comprimidas. A exclusão é assíncrona e o excedente pode gerar cobrança. |
-| [Cloud Monitoring](https://cloud.google.com/products/observability/pricing) | Um ponto a cada cinco minutos, cerca de 8.640 em 30 dias. Conferir os primeiros 150 MiB gratuitos da conta. O Google prevê cobrança de alertas a partir de 01/09/2027, no mínimo US$ 0,35/mês por referência de métrica, mais consultas. Reavaliar antes dessa data e desativar a política se o custo não for aprovado. |
+| [Compute Engine & Disk](https://cloud.google.com/free/docs/free-cloud-features) | One regular `e2-micro` in `us-east1-b`. Free hours are pooled monthly across `us-east1`, `us-central1`, and `us-west1`. One 30 GB `pd-standard` boot disk uses the 30 GB-month allowance. The disk remains billed/allocated if the VM is deleted without deleting the disk. |
+| [Networking](https://cloud.google.com/vpc/network-pricing) | External IPv6 carries no address fee. Plan within 1 GB/month of eligible North America egress (excluding China and Australia destinations). Measure actual traffic, including WhatsApp media hosts. An in-use external IPv4 at US$ 0.005/h would cost ~US$ 3.65 per 730 h. |
+| [Cloud Storage](https://cloud.google.com/storage/pricing) | Regional Standard bucket in `us-east1` (same region as the VM). Verify 5 GB-month, 5,000 Class A, and 50,000 Class B operations under the [free tier](https://cloud.google.com/free/docs/free-cloud-features). Size storage for ~7 daily compressed archives. Lifecycle deletion is asynchronous and overages may be billed. |
+| [Cloud Monitoring](https://cloud.google.com/products/observability/pricing) | One data point every 5 minutes (~8,640/30 days). Verify the account's first 150 MiB free ingestion. Google plans to bill alert policies starting 2027-09-01 (minimum US$ 0.35/month per metric reference plus queries); re-evaluate before that date and disable the policy if unapproved. |
 
-Sem Cloud NAT, balanceador, snapshots de disco ou agente de logs. O limite mensal configurável (`MONTHLY_BUDGET_USD`, padrão US$ 100; `0` registra sem bloquear) regula a admissão de novos trabalhos na aplicação, separadamente da infraestrutura. Trabalhos já admitidos podem terminar.
+No Cloud NAT, load balancer, disk snapshots, or Cloud Logging agent are used. The application's monthly cap (`MONTHLY_BUDGET_USD`, default US$ 100; `0` tracks without blocking) governs new Gemini API work separately from cloud infrastructure. Already-admitted work is allowed to finish.
 
-### Por que Cloud Storage
+### Why Cloud Storage
 
-O [backup nativo do WhatsApp](https://faq.whatsapp.com/481135090640375/?cms_platform=android) protege as conversas do aplicativo e [ocupa espaço da conta Google](https://support.google.com/googleone/answer/9004014?hl=pt-BR). Ele não contém os bancos locais do ICEstente com sessão vinculada, notas, fontes e histórico financeiro. Enviá-los à parte pelo Drive aproveitaria eventual espaço livre, mas [exigiria OAuth de usuário ou um drive compartilhado](https://developers.google.com/workspace/drive/api/guides/handle-errors).
+[WhatsApp's built-in backup](https://faq.whatsapp.com/481135090640375/?cms_platform=android) protects mobile app history and [counts against Google account storage](https://support.google.com/googleone/answer/9004014). It does not include ICEstente's local SQLite databases (paired session, memory notes, sources, and financial ledger). Uploading to Google Drive would require [user OAuth or a Shared Drive](https://developers.google.com/workspace/drive/api/guides/handle-errors).
 
-O Cloud Storage usa a identidade temporária da VM sem token pessoal. O bucket privado permite ao bot apenas criar objetos. O ciclo de vida cuida da retenção. O custo depende do volume armazenado. Acompanhe a fatura sem interromper o backup quando uma cópia crescer.
+Cloud Storage uses the VM's short-lived metadata identity with no personal token or exported key. The private bucket grants the VM object creation only, lifecycle rules handle retention, and cost scales strictly with stored volume.
 
-## 1. Preparar o projeto
+## 1. Prepare the Project
 
-Use uma estação com Git, Bash, [gcloud](https://cloud.google.com/sdk/docs/install) autenticado, SSH e SCP. Os exemplos usam Bash. No Windows, execute os scripts em Git Bash com o SDK no PATH. Mantenha o estado fora do repositório. Proteja o `.env` local ignorado pelo Git.
+Use a workstation with Git, Bash, authenticated [gcloud](https://cloud.google.com/sdk/docs/install), SSH, and SCP. Examples below use Bash (on Windows, run in Git Bash with the SDK on `PATH`). Keep runtime state outside the Git repository and protect your Git-ignored local `.env`.
 
-O operador precisa de permissão para ativar APIs e criar recursos no projeto. Para acesso administrativo, configure [IAP](https://cloud.google.com/iap/docs/using-tcp-forwarding) limitado à porta 22, [OS Login](https://cloud.google.com/compute/docs/oslogin/set-up-oslogin) com `roles/compute.osAdminLogin`, leitura da instância e `roles/iam.serviceAccountUser` na conta anexada. Restrinja esses acessos aos operadores. A VM usa uma identidade própria (`icestente`), com criação de objetos no bucket e escrita de métricas no projeto. Não gere chave de serviço.
+The operator needs permission to enable APIs and create project resources. For administrative access, configure [IAP](https://cloud.google.com/iap/docs/using-tcp-forwarding) restricted to port 22, [OS Login](https://cloud.google.com/compute/docs/oslogin/set-up-oslogin) with `roles/compute.osAdminLogin`, instance read access, and `roles/iam.serviceAccountUser` on the attached service account. Restrict these grants strictly to operators. The VM uses its own dedicated service account (`icestente`) limited to object creation on the bucket and metric writes in the project. Never generate a static service-account key.
 
 ```bash
-PROJECT=seu-projeto
+PROJECT=your-project
 ZONE=us-east1-b
 bash deploy/provision.sh "$PROJECT"
 ```
 
-Revise o plano. Apenas após confirmar cotas, preços, permissões e autorização, execute uma vez em projeto sem recursos homônimos.
+Review the dry-run plan carefully. Only after confirming quotas, pricing, permissions, and authorization, apply once in a project without conflicting resource names:
 
 ```bash
 bash deploy/provision.sh "$PROJECT" --apply
 ```
 
-Confirme na descrição o tipo da VM, `stackType: IPV4_IPV6`, um `networkIP` privado, `ipv6AccessConfigs` com IPv6 externo e ausência de `accessConfigs[].natIP`. Confira o disco, as rotas e o firewall. Se uma etapa falhar, confira os recursos existentes e retome pelo comando pendente do plano. A criação não apaga recursos para tentar novamente. Com a VM parada, o disco continua ocupando a franquia.
+Verify the resulting VM machine type, `stackType: IPV4_IPV6`, private `networkIP`, external `ipv6AccessConfigs`, and absence of `accessConfigs[].natIP`. Verify disk, routes, and firewall rules. If a step fails, inspect existing resources and resume from the pending command; the script never deletes resources automatically. A stopped VM's persistent disk still consumes quota.
 
-## 2. Entregar a versão
+## 2. Deliver a Release
 
-Na raiz do projeto, use um commit publicado e uma árvore limpa. Transfira o pacote pelo túnel. A VM não precisa de acesso ao GitHub. O exemplo usa um diretório local privado apontado por `WORK`.
+From the repository root on a published commit and clean working tree, transfer an archive over IAP (the VM never needs GitHub access). The example uses a private local staging directory `WORK`.
 
 ```bash
 REV=$(git rev-parse HEAD)
@@ -56,10 +56,10 @@ gcloud compute scp "$WORK/$REV.tar.gz" "icestente:stage/$REV/app.tar.gz" "${IAP[
 gcloud compute ssh icestente "${IAP[@]}"
 ```
 
-Na VM Debian 13 x86-64, use uma conta administrativa comum com `sudo`. Substitua o valor de `REV` pelo SHA completo acima.
+On the Debian 13 x86-64 VM, use a regular admin user with `sudo`, substituting the full commit SHA:
 
 ```bash
-REV=sha_completo_do_commit
+REV=full_commit_sha
 sudo apt-get update
 sudo apt-get install -y ca-certificates curl xz-utils
 cd "$HOME/stage/$REV"
@@ -67,23 +67,23 @@ tar -xzf app.tar.gz
 bash deploy/install.sh "$REV"
 ```
 
-O instalador configura [1 GiB de swap](https://manpages.debian.org/trixie/util-linux/mkswap.8.en.html) (`/icestente.swap`) no disco existente se não houver swap ativa nem o arquivo reservado. Verifica o SHA-256 do Node, testa TLS com preferência por IPv6, instala o lockfile sem scripts de pacotes e roda os testes offline em série. Código e runtime ficam em `/opt/icestente/releases/<SHA>`, sob propriedade de root.
+The installer configures [1 GiB of swap](https://manpages.debian.org/trixie/util-linux/mkswap.8.en.html) (`/icestente.swap`) if no swap is active or reserved, verifies Node's SHA-256 checksum, tests IPv6-preferred TLS connectivity, installs lockfile dependencies with `--ignore-scripts`, and runs the offline test suite serially. Code and Node runtime are installed root-owned under `/opt/icestente/releases/<SHA>`.
 
-### Rede
+### Networking
 
-Valide na própria VM com `node/bin/node src/ops/network.ts --ipv6-only`. O teste aceita nomes adicionais de servidores de mídia, sem URLs ou parâmetros. Testa TLS sem login ou chamadas de IA. A saída indica a família de IP utilizada. O IPv4 privado serve ao IAP e ao [acesso privado às APIs do Google](https://cloud.google.com/vpc/docs/private-google-access).
+Validate connectivity from the VM using `node/bin/node src/ops/network.ts --ipv6-only`. The tool accepts additional media hostnames (hostnames only, no URLs or query parameters) and tests TLS without logging in or calling AI APIs. Private IPv4 handles IAP SSH and [Private Google Access](https://cloud.google.com/vpc/docs/private-google-access).
 
-Se uma dependência essencial falhar de forma reproduzível, verifique DNS, rotas, certificados e o host de mídia real. Se precisar de IPv4 externo, [adicione um endereço efêmero](https://docs.cloud.google.com/sdk/gcloud/reference/compute/instances/add-access-config) pelo terminal administrativo. Mantenha o firewall e o IPv6. Registre custo e motivo.
+If a critical external host fails reproducibly over IPv6, inspect DNS, routes, certificates, and the actual media hostname. If external IPv4 is temporarily required, [attach an ephemeral IPv4](https://docs.cloud.google.com/sdk/gcloud/reference/compute/instances/add-access-config) while keeping the firewall and IPv6 intact, recording cost and rationale:
 
 ```bash
 gcloud compute instances add-access-config icestente --project="$PROJECT" --zone="$ZONE" --network-tier=PREMIUM
 ```
 
-Repita `node/bin/node src/ops/network.ts` e a operação afetada. Se não houver benefício, remova o endereço com `gcloud compute instances delete-access-config icestente --project="$PROJECT" --zone="$ZONE" --access-config-name=external-nat`. Para repetir uma instalação incompleta, extraia o pacote em diretório novo.
+Retest with `node/bin/node src/ops/network.ts` and the affected flow. If unneeded, remove it with `gcloud compute instances delete-access-config icestente --project="$PROJECT" --zone="$ZONE" --access-config-name=external-nat`. To retry an incomplete install, extract the archive into a fresh staging directory.
 
-## 3. Transferir a primeira instalação
+## 3. Transfer Initial State
 
-Encerre o bot de origem com Ctrl+C e aguarde a saída. Na estação, use o mesmo `DATA_DIR` da instalação existente. A exportação exige um destino novo. Os comandos seguintes usam `WORK` e `IAP` definidos no passo 2.
+Stop the source bot cleanly with `Ctrl+C` and wait for exit. On the workstation, export from the existing `DATA_DIR` into a new directory (`WORK` and `IAP` as defined in Step 2):
 
 ```bash
 node src/ops/state.ts export "$WORK/state"
@@ -92,20 +92,20 @@ gcloud compute ssh icestente "${IAP[@]}" --command='install -d -m 700 stage/priv
 gcloud compute scp --recurse "$WORK/state/runtime" .env icestente:stage/private/ "${IAP[@]}"
 ```
 
-Confira totais mensais em microdólares e contagem de lançamentos. Mantenha uma cópia segura independente do `.env`. Para uma virada limpa autorizada, pare o serviço e o temporizador antes de executar `export NOVO_DESTINO --fresh` no estado mais recente: a validação na origem verifica apenas a sessão e o orçamento, a cópia preserva sessão e saldo e cria um `icestente.db` v1 vazio com o instante de corte (`history_start_ms`), validando os três bancos no destino. A exportação preserva os originais. Só restaure conjuntos posteriores ao corte com o mesmo `history_start_ms`.
+Verify monthly micro-dollar totals and entry counts, and keep a separate secure backup of `.env`. For an authorized clean cutover (`t = 0`), stop the service and timer before running `export NEW_DIR --fresh` against the latest state: source validation checks only session and ledger, preserves both, creates an empty v1 `icestente.db` stamped with `history_start_ms`, and verifies all three databases at the destination. Exporting never mutates originals; only restore post-cutover archives sharing the same `history_start_ms`.
 
-Na VM, a importação recusa uma instalação existente. Confira os totais novamente. Proteja e remova as cópias temporárias da transferência após a aceitação, sem remover os originais ou os backups necessários.
+On the VM, `import.sh` refuses to overwrite an existing installation. Re-check billing totals, then securely remove temporary transfer directories once verified:
 
 ```bash
 cd "$HOME/stage/$REV"
 bash deploy/import.sh "$REV" "$HOME/stage/private/runtime" "$HOME/stage/private/.env"
 ```
 
-## 4. Conferir e ativar
+## 4. Verify & Activate
 
-O serviço lê `/etc/icestente/.env`. O systemd mantém os três bancos em `/var/lib/icestente`, mesmo se a origem tiver outro `DATA_DIR`. Exige sessão pareada, chave Gemini e `ICE_ID` autorizado. Deixe `WA_PAIRING_NUMBER` vazio. QR e código nunca são impressos pelo serviço. Se a sessão for revogada, pare o serviço para refazer o pareamento de forma controlada.
+The service reads `/etc/icestente/.env` and systemd pins all three databases under `/var/lib/icestente` regardless of any source `DATA_DIR`. Managed startup requires a pre-paired WhatsApp session, Gemini API key, and authorized `ICE_ID`. Leave `WA_PAIRING_NUMBER` empty — QR codes and pairing codes are never printed under systemd. If a session is revoked, stop the service before re-pairing in a controlled session.
 
-Antes da primeira conexão, revise o arquivo com `sudoedit /etc/icestente/.env`. Para um teste em sombra, use os valores abaixo. A sombra suprime apenas o envio de mensagens. A presença, a gravação e as chamadas ao Gemini continuam reais.
+Review `/etc/icestente/.env` via `sudoedit /etc/icestente/.env` before connecting. For an initial shadow test (which suppresses only outbound WhatsApp sends while presence checks, persistence, and Gemini calls remain real):
 
 ```dotenv
 WA_SHADOW_MODE=true
@@ -115,13 +115,13 @@ WA_MARK_ONLINE=false
 LOG_MESSAGE_CONTENT=false
 ```
 
-Execute a prévia na VM. Ela mostra os ajustes efetivos sem abrir os bancos ou conectar a sessão.
+Preview effective settings on the VM without opening databases or connecting WhatsApp:
 
 ```bash
 bash deploy/activate.sh "$REV"
 ```
 
-Com os ajustes conferidos e a conexão autorizada, ative a versão.
+Once verified and authorized, activate and start the release:
 
 ```bash
 bash deploy/activate.sh "$REV" --start
@@ -129,13 +129,13 @@ sudo systemctl status icestente.service icestente-maintenance.timer
 sudo journalctl --namespace=icestente -u icestente -u icestente-maintenance -f
 ```
 
-Confirme `startup.ready`, `wa.connected` e o modo esperado. Para operação normal aprovada, ajuste `WA_SHADOW_MODE=false` e as políticas de grupos e chamadas no mesmo arquivo, repita a prévia e reinicie com `sudo systemctl restart icestente.service`. Para interromper inclusive no próximo boot, use `sudo systemctl disable --now icestente-maintenance.timer icestente.service` e confira se a manutenção terminou.
+Confirm `startup.ready`, `wa.connected`, and the expected operating mode. For live operation, set `WA_SHADOW_MODE=false` and desired group/call policies in `/etc/icestente/.env`, rerun the preview, and restart with `sudo systemctl restart icestente.service`. To disable across reboots, run `sudo systemctl disable --now icestente-maintenance.timer icestente.service` and confirm maintenance is idle.
 
-O [journal exclusivo](https://manpages.debian.org/trixie/systemd/journald.conf.5.en.html) gira diariamente com retenção de até sete dias e meta de 64 MiB em disco. Verifique `sudo journalctl --namespace=icestente --disk-usage`. Os identificadores nos logs são privados.
+The [isolated journal namespace](https://manpages.debian.org/trixie/systemd/journald.conf.5.en.html) rotates daily with 7-day retention and a 64 MiB disk cap (`sudo journalctl --namespace=icestente --disk-usage`). Identifiers in logs remain private.
 
-## 5. Monitorar e restaurar
+## 5. Monitor & Restore
 
-Após o primeiro `backup.uploaded` e `health.ok`, crie um canal de e-mail no Monitoring. Na estação, associe o canal verificado à política abaixo. Aguarde outro ponto após criá-la. Um [alerta por ausência](https://cloud.google.com/monitoring/alerts/metric-absence) precisa desse ponto inicial.
+After observing the first `backup.uploaded` and `health.ok`, create a verified email notification channel in Cloud Monitoring and attach it to `deploy/alert.json`. Wait for one additional heartbeat point after creating an [absence alert policy](https://cloud.google.com/monitoring/alerts/metric-absence):
 
 ```bash
 gcloud monitoring policies create --project="$PROJECT" --policy-from-file=deploy/alert.json \
@@ -143,13 +143,13 @@ gcloud monitoring policies create --project="$PROJECT" --policy-from-file=deploy
 gcloud storage ls -l "gs://$PROJECT-icestente/daily/"
 ```
 
-A cada minuto o bot registra a conexão. Na primeira execução e a cada 24 h, prepara uma cópia online dos três bancos, em sequência. A manutenção roda a cada cinco minutos, valida, compacta e envia a cópia antes de registrar o sucesso. Se o envio falhar, a próxima execução tenta novamente com a cópia pendente. Se a verificação local falhar, a manutenção registra `backup.invalid` e descarta apenas `snapshot.ready`. A próxima verificação do bot refaz a cópia vencida. Reserve espaço para os originais, a cópia SQLite, o arquivo comprimido e as versões instaladas.
+Every minute the running process records connection heartbeat; on first run and every 24 hours it prepares an online SQLite snapshot of all three databases sequentially. Maintenance runs every 5 minutes, verifies integrity, compresses, and uploads the snapshot before marking success. Upload failures retry automatically on the next tick; local integrity failures log `backup.invalid` and clear only `snapshot.ready` so the bot captures a fresh copy. Keep free disk space for live databases, snapshots, compressed archives, and installed releases.
 
-O sinal (`custom.googleapis.com/icestente/healthy`) exige processo responsivo, WhatsApp conectado, mais de 2 GiB livres e backup confirmado com menos de 25 h. Pouco espaço dispara aviso sem vetar o envio. Após 20 minutos sem sinal, confira a VM, ambas as unidades, conexão, data do último objeto, permissões e faturamento. O sinal não mede a qualidade das respostas. Corrija a causa e teste com `sudo systemctl start icestente-maintenance.service`.
+The health metric (`custom.googleapis.com/icestente/healthy`) requires a responsive process, connected WhatsApp session, > 2 GiB free disk space, and a confirmed backup newer than 25 hours. Low disk warns without blocking backup upload. If silent for 20 minutes, inspect the VM, both systemd units, WhatsApp connectivity, latest bucket object, IAM permissions, and billing. Health heartbeats do not evaluate answer quality. After fixing any issue, verify immediately with `sudo systemctl start icestente-maintenance.service`.
 
-### Capacidade da e2-micro
+### Monitoring `e2-micro` Capacity
 
-Confira o uso durante áudio, consolidação e backup. Repita após reiniciar para verificar a swap persistente.
+Check memory, swap, disk, and kernel OOM events during audio, consolidation, and backup windows (and after reboots to confirm persistent swap):
 
 ```bash
 free -h
@@ -160,22 +160,28 @@ sudo systemctl show icestente.service -p MemoryCurrent -p MemoryPeak -p NRestart
 sudo journalctl -k -g 'oom|Out of memory|Killed process'
 ```
 
-A swap absorve picos. Verifique entradas e saídas contínuas (`si`/`so`), espera por disco (`wa`), CPU e latência p95. Investigue o processo responsável antes de propor uma máquina maior. Usar swap ocasionalmente não justifica aumentar a VM.
+Swap is expected to absorb occasional spikes. Investigate continuous swap thrashing (`si`/`so`), I/O wait (`wa`), CPU, and p95 latency before resizing the VM; occasional swap use alone does not justify a larger machine.
 
-### Restauração
+### Restoring from Backup
 
-A conta da VM só cria objetos. Para restauração, um operador com acesso de leitura baixa uma cópia em diretório privado. Confira a origem e o conteúdo antes de extrair. A cópia contém sessão e mensagens sensíveis. O bucket usa [criptografia do Google](https://cloud.google.com/storage/docs/encryption/default-keys), acesso uniforme, bloqueio público e [expiração](https://cloud.google.com/storage/docs/lifecycle) após sete dias. A recuperação adicional por `soft delete` está desativada. Preserve uma cópia independente antes de uma pausa prolongada.
+The VM service account is create-only. To restore, an operator with read access downloads an archive to a private directory and verifies origin and contents before extracting (archives contain sensitive session keys and messages). The bucket enforces [Google-managed encryption](https://cloud.google.com/storage/docs/encryption/default-keys), uniform access, public-access prevention, and [7-day lifecycle expiration](https://cloud.google.com/storage/docs/lifecycle) with soft delete disabled. Keep an offline copy before any extended pause:
 
 ```bash
 mkdir -m 700 "$WORK/restore"
-gcloud storage cp "gs://$PROJECT-icestente/daily/NOME.tar.gz" "$WORK/restore.tar.gz"
+gcloud storage cp "gs://$PROJECT-icestente/daily/NAME.tar.gz" "$WORK/restore.tar.gz"
 tar -tzf "$WORK/restore.tar.gz"
 tar -xzf "$WORK/restore.tar.gz" -C "$WORK/restore" icestente.db wa-session.db budget.db
 node src/ops/state.ts check "$WORK/restore"
 ```
 
-Para recuperação real, isole a instância anterior, prefira o disco preservado e reconcilie eventuais cobranças posteriores ao backup antes de retomar. Se precisar restaurar, use o conjunto verificado no passo 3 em máquina limpa com o `.env` protegido. Uma sessão restaurada pode exigir novo pareamento. A perda possível corresponde ao tempo desde a última cópia bem-sucedida, tipicamente até um dia mais o intervalo de verificação. As cópias são consistentes por banco, feitas em sequência.
+For real incident recovery, isolate the prior instance first, prefer the preserved disk over an older archive, and reconcile any API spend incurred after the backup before resuming. When restoring onto a clean VM, import the verified set via Step 3 with a protected `.env`. Restored WhatsApp sessions may require re-pairing. Maximum RPO is typically up to 24 hours plus the check interval; backups are consistent per database, taken sequentially.
 
-## 6. Atualizar ou reverter
+## 6. Upgrade or Roll Back
 
-Verifique o backup e o espaço livre. Repita o passo 2 para outro commit aprovado e o passo 4 para trocar o link `current`. Não repita a importação. Para reverter, execute `bash /opt/icestente/releases/SHA_ANTERIOR/deploy/activate.sh SHA_ANTERIOR --start` com uma versão compatível com o schema atual. Valide a reconexão e a retomada do sinal. Mantenha a versão anterior disponível. Revise mensalmente os pacotes Debian, a versão e o hash [oficiais do Node](https://nodejs.org/dist/v26.14.0/SHASUMS256.txt), o espaço das versões instaladas e a fatura sem créditos promocionais. Não há atualização automática da aplicação.
+Verify recent backups and free disk space, repeat Step 2 for the approved commit, and run Step 4 to switch the `current` symlink (do not re-run `import.sh`). To roll back to a schema-compatible release:
+
+```bash
+bash /opt/icestente/releases/PREVIOUS_SHA/deploy/activate.sh PREVIOUS_SHA --start
+```
+
+Confirm WhatsApp reconnection and health heartbeats, and keep the previous release directory until the new release is verified. Review Debian security packages, [official Node checksums](https://nodejs.org/dist/v26.14.0/SHASUMS256.txt), installed release disk usage, and non-promotional billing monthly. The application never self-updates.

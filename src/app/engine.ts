@@ -1,4 +1,4 @@
-import { callPaid, GEMINI_MODEL, type BudgetDenyReason, type BudgetLedger, type PaidWork } from '../budget.ts';
+import { billingMonth, callPaid, GEMINI_MODEL, type BudgetDenyReason, type BudgetLedger, type PaidWork } from '../budget.ts';
 import type { Config } from '../config.ts';
 import {
   detectFileGenerationIntent,
@@ -49,7 +49,6 @@ type MessageOutcome =
   | { status: 'stored_silent'; messageId: number }
   | { status: 'batched'; messageId: number }
   | { status: 'help_replied'; responseWaId: string }
-  | { status: 'task_replied'; responseWaId: string }
   | { status: 'schedule_replied'; responseWaId: string }
   | { status: 'denied'; requestId: number; reason: string }
   | { status: 'replied'; requestId: number; responseWaId: string; responseLang: Lang; sources: number[]; costMicros: number }
@@ -122,7 +121,7 @@ interface RequestInput {
 /**
  * Core application engine (100% offline-testable via WhatsAppPort & LlmPort).
  * Coordinates presence authorization, silent tracking, unified audio/media processing,
- * personal tasks/schedules, DM forward batching, per-chat serialization, retrieval, budgeting, and replies.
+ * personal scheduled messages, DM forward batching, per-chat serialization, retrieval, budgeting, and replies.
  */
 export class ICEstenteEngine {
   readonly auth: AuthService;
@@ -291,7 +290,7 @@ export class ICEstenteEngine {
     this.stopping = true;
   }
 
-  /** Periodic engine maintenance (unauthorized group leaves, task reminders, and scheduled messages). */
+  /** Periodic engine maintenance (unauthorized group leaves and scheduled messages). */
   async runMaintenance(): Promise<void> {
     await this.auth.processPendingLeaves();
     await this.personal.runMaintenance();
@@ -302,18 +301,13 @@ export class ICEstenteEngine {
   }
 
   /** Flushes pending DM forward batches and waits for queued requests and active media/memory work to settle. */
-  async flushBatches(): Promise<MessageOutcome[]> {
-    const outcomes: MessageOutcome[] = [];
-    const results = await Promise.allSettled([...this.pendingBatches.keys()].map((chatId) => this.flushChatBatch(chatId)));
-    for (const r of results) {
-      if (r.status === 'fulfilled' && r.value) outcomes.push(r.value);
-    }
+  async flushBatches(): Promise<void> {
+    await Promise.allSettled([...this.pendingBatches.keys()].map((chatId) => this.flushChatBatch(chatId)));
     while (this.chatChains.size > 0) {
       await Promise.allSettled([...this.chatChains.values()]);
     }
     await this.media.waitForInFlight();
     await this.memory.idle();
-    return outcomes;
   }
 
   /** Main entry point for every normalized inbound message. */
@@ -736,7 +730,6 @@ export class ICEstenteEngine {
           )?.senderName ??
           null;
 
-    const openTasks = privatePersonal && !msg.isForwarded && memoryScope ? this.personal.promptTaskLines(memoryScope) : [];
     const scheduleTargets: ScheduleTarget[] | undefined =
       privatePersonal && !msg.isForwarded && (msg.kind === 'text' || msg.kind === 'audio') && memoryScope
         ? [
@@ -748,7 +741,7 @@ export class ICEstenteEngine {
     const startedAt = this.clock.now();
     const gen = await this.generateReply({
       requestId, msg, intent: effectiveIntent, instruction: queryText, responseLang, requesterName,
-      targets, safeFallback, targetUnavailable, context, ctx, openTasks, scheduleTargets,
+      targets, safeFallback, targetUnavailable, context, ctx, scheduleTargets,
       checkMemory, allowFile: fileIntent.active, evidenceAuthorized, work,
     });
     if (!gen.ok) {
@@ -953,7 +946,6 @@ export class ICEstenteEngine {
     targetUnavailable: boolean;
     context: readonly StoredMessage[];
     ctx: { memory: string[]; groupNames: Record<string, string>; estimatedTokens: number };
-    openTasks: readonly string[];
     scheduleTargets?: readonly ScheduleTarget[];
     checkMemory: boolean;
     allowFile: boolean;
@@ -964,13 +956,12 @@ export class ICEstenteEngine {
     | { ok: false; kind: 'unauthorized' | 'config_error' | 'llm_failed'; status: 'denied' | 'failed'; reason: string }
     | { ok: false; kind: 'budget_denied'; status: 'denied'; reason: BudgetDenyReason }
   > {
-    const { msg, ctx, openTasks, scheduleTargets, allowFile } = input;
+    const { msg, ctx, scheduleTargets, allowFile } = input;
     const estimatedInput =
       PROMPT_OVERHEAD_TOKENS +
       ctx.estimatedTokens +
       estimateTokens(input.instruction) +
       estimateTokens(input.safeFallback) +
-      (openTasks.length ? estimateTokens(openTasks.join('\n')) : 0) +
       (scheduleTargets ? estimateTokens(scheduleTargets.map((t) => t.name).join(' ')) + scheduleTargets.length * 10 : 0);
     let maxOutputTokens = allowFile ? FILE_GEN_MAX_OUTPUT_TOKENS : 2048;
 
@@ -1002,7 +993,6 @@ export class ICEstenteEngine {
             context: input.context,
             memory: ctx.memory,
             groupNames: ctx.groupNames,
-            ...(openTasks.length ? { tasks: openTasks } : {}),
             ...(scheduleTargets ? { scheduleTargets, currentTimeMs: this.clock.now() } : {}),
             checkMemory: input.checkMemory,
             ...(allowFile ? { allowFile: true } : {}),
@@ -1160,8 +1150,7 @@ export class ICEstenteEngine {
   }
 
   private async maybeSendBudgetNotice(chatId: string, lang: Lang, reason: BudgetDenyReason, replyToWaId: string): Promise<void> {
-    const snap = this.budget.snapshot(this.clock.now());
-    const period = snap.month;
+    const period = billingMonth(this.clock.now());
     const key = `budget_notice:${chatId}:${reason}:${period}`;
     if (this.store.getKv(key) !== null) return;
     const sent = await this.sendAndStoreReply(chatId, budgetExceededReply(lang), replyToWaId);

@@ -48,7 +48,7 @@ describe('identity & presence-based authorization', () => {
     wa.groups.set(g, [{ jid: AUTH_JID, phone: '5511999991111' }, { jid: FRIEND_JID, phone: '8613800138000' }]);
     clock.advance(2_000);
     assert.deepEqual(await auth.processPendingLeaves(), []);
-    assert.equal(await auth.isGroupActive(g), true);
+    assert.equal(await auth.isChatAuthorized(g), true);
 
     // Authorizer leaves and bot-alone or non-authorizer group expires -> leaves.
     wa.groups.set(g, [{ jid: BOT_JID, phone: '5511900000000' }]);

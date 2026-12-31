@@ -1,6 +1,6 @@
 import type { Config } from '../config.ts';
 import { isMediaAttachmentKind, mediaExtractSummary } from '../domain/media.ts';
-import { estimateTokens, fold } from '../domain/text.ts';
+import { estimateTokens, fold, hasHan } from '../domain/text.ts';
 import type { Intent, StoredMessage, TargetRef } from '../domain/types.ts';
 import type { Store, StoredNote } from './store.ts';
 
@@ -77,20 +77,12 @@ function stemLatin(word: string): string {
   return stem;
 }
 
-/** Builds an FTS5 OR query directly from extracted terms. */
+/** Builds an FTS5 OR query directly from already-extracted terms. */
 export function buildFtsQuery(terms: readonly string[], maxClauses = 40): string | null {
   const clauses = new Set<string>();
   for (const term of terms) {
-    for (const run of term.match(HAN_RUN_G) ?? []) {
-      if ([...run].length === 1 && ZH_STOPCHARS.has(run)) continue;
-      clauses.add(quote(spaced(run)));
-    }
-    const latin = term.replace(HAN_RUN_G, ' ');
-    for (const w of latin.match(WORD_G) ?? []) {
-      const f = fold(w);
-      if (f.length < 2 || PT_STOPWORDS.has(f)) continue;
-      clauses.add(`${quote(stemLatin(f))}*`);
-    }
+    if (!term) continue;
+    clauses.add(hasHan(term) ? quote(spaced(term)) : `${quote(stemLatin(term))}*`);
   }
   if (clauses.size === 0) return null;
   return [...clauses].slice(0, maxClauses).join(' OR ');

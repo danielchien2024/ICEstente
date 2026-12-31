@@ -197,7 +197,7 @@ describe('ICEstenteEngine (offline end-to-end)', () => {
     }
     const rRm = await engine.onReaction({ chatId: gShared, chatType: 'group', targetMessageId: botReply.waId, sender: { jid: ICE_JID }, emoji: '', timestamp: clock.now() + 7100, fromMe: false });
     assert.equal(rRm.status, 'removed');
-    assert.equal(store.listReactions().length, 0);
+    assert.equal(store.db.prepare('SELECT COUNT(*) AS c FROM reactions').get()!.c, 0);
 
     // Startup recovery reconciles reservations, audio/media, pending requests, and invalidates groups; shutdown blocks new traffic.
     budget.reserve({ task: 'respond', model: 'gemini-4-hydrogen', passive: false, estimate: { inputTokens: 100, outputTokens: 10 }, now: clock.now() });

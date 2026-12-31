@@ -214,12 +214,11 @@ function buildMediaInfo(
   raw: WAMessage,
   kind: 'image' | 'document',
   attachment: { mimetype?: string | null; fileLength?: unknown; fileName?: string | null },
-  mediaRefOverride?: string,
 ): MediaInfo {
   const mimeType = attachment.mimetype?.split(';')[0]?.trim().toLowerCase() ?? '';
   const fileName = kind === 'document' ? attachment.fileName?.trim() || undefined : undefined;
   const fileBytes = toFileBytes(attachment.fileLength);
-  const ref = mediaRefOverride ?? serializeMediaRef(raw);
+  const ref = serializeMediaRef(raw);
   return {
     mimeType,
     ...(fileName ? { fileName } : {}),
@@ -234,7 +233,7 @@ function buildMediaInfo(
  */
 export function normalizeMessage(
   raw: WAMessage,
-  opts: { chatName?: string; mediaRef?: string; offline?: boolean; nowMs?: number } = {},
+  opts: { chatName?: string; offline?: boolean; nowMs?: number } = {},
 ): InboundMessage | null {
   const remoteJid = raw.key?.remoteJid;
   const messageId = raw.key?.id;
@@ -262,7 +261,7 @@ export function normalizeMessage(
   const quoted = extractQuoted(ctx);
 
   let audio: AudioInfo | undefined;
-  const audioMediaRef = kind === 'audio' && content.audioMessage ? (opts.mediaRef ?? serializeMediaRef(raw)) : null;
+  const audioMediaRef = kind === 'audio' && content.audioMessage ? serializeMediaRef(raw) : null;
   if (kind === 'audio' && content.audioMessage && audioMediaRef) {
     const rawMime = content.audioMessage.mimetype ?? 'audio/ogg';
     const cleanMime = rawMime.split(';')[0]?.trim() || 'audio/ogg';
@@ -275,9 +274,9 @@ export function normalizeMessage(
 
   const media =
     kind === 'image' && content.imageMessage
-      ? buildMediaInfo(raw, 'image', content.imageMessage, opts.mediaRef)
+      ? buildMediaInfo(raw, 'image', content.imageMessage)
       : kind === 'document' && content.documentMessage
-        ? buildMediaInfo(raw, 'document', content.documentMessage, opts.mediaRef)
+        ? buildMediaInfo(raw, 'document', content.documentMessage)
         : undefined;
 
   return {

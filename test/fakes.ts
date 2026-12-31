@@ -31,7 +31,6 @@ export const BOT_LID = '999000111@lid';
 export const AUTH_JID = '5511999991111@s.whatsapp.net';
 export const ICE_JID = '5511999992222@s.whatsapp.net';
 export const FRIEND_JID = '8613800138000@s.whatsapp.net';
-export const DEFAULT_GROUP_ID = '1203630100@g.us';
 
 export class FakeClock implements Clock {
   private current: number;
@@ -44,10 +43,10 @@ export class FakeClock implements Clock {
 export class FakeLogSink {
   readonly lines: string[] = [];
   readonly logger: Logger;
-  constructor(opts: { logMessageContent?: boolean; clock?: Clock } = {}) {
+  constructor(opts: { clock?: Clock } = {}) {
     this.logger = createLogger({
       level: 'debug',
-      logMessageContent: opts.logMessageContent ?? false,
+      logMessageContent: false,
       clock: opts.clock,
       write: (line) => this.lines.push(line),
     });
@@ -67,8 +66,6 @@ export class FakeWhatsApp implements WhatsAppPort {
   readonly leftGroups: string[] = [];
   readonly sent: Array<{ chatId: string; text: string; replyToWaId?: string; waId: string }> = [];
   readonly sentDocuments: Array<{ chatId: string; doc: OutboundDocument; replyToWaId?: string; waId: string }> = [];
-  readonly rejectedCalls: Array<{ callId: string; fromJid: string }> = [];
-  rejectCallResult: boolean | 'throw' = true;
   connected = true;
   sendError: Error | null = null;
   downloadCalls = 0;
@@ -113,10 +110,8 @@ export class FakeWhatsApp implements WhatsAppPort {
     return { waId };
   }
 
-  async rejectCall(callId: string, fromJid: string): Promise<boolean> {
-    if (this.rejectCallResult === 'throw') throw new Error('reject_unsupported');
-    if (this.rejectCallResult) this.rejectedCalls.push({ callId, fromJid });
-    return this.rejectCallResult;
+  async rejectCall(): Promise<boolean> {
+    return true;
   }
 }
 
@@ -124,7 +119,6 @@ export class FakeLlm implements LlmPort {
   readonly transcribeCalls: TranscribeInput[] = [];
   readonly consolidateCalls: ConsolidateInput[] = [];
   readonly extractMediaCalls: ExtractMediaInput[] = [];
-  readonly selectMediaCalls: SelectMediaInput[] = [];
   readonly respondCalls: RespondInput[] = [];
 
   onConsolidate: (input: ConsolidateInput) => Promise<{ notes: MemoryNote[] | null; usage: { inputTokens: number; outputTokens: number } }> =
@@ -147,7 +141,7 @@ export class FakeLlm implements LlmPort {
   consolidate(input: ConsolidateInput) { this.consolidateCalls.push(input); return this.onConsolidate(input); }
   async transcribe(input: TranscribeInput) { this.transcribeCalls.push(input); return this.onTranscribe(input); }
   async extractMedia(input: ExtractMediaInput) { this.extractMediaCalls.push(input); return this.onExtractMedia(input); }
-  async selectMedia(input: SelectMediaInput) { this.selectMediaCalls.push(input); return this.onSelectMedia(input); }
+  async selectMedia(input: SelectMediaInput) { return this.onSelectMedia(input); }
   async respond(input: RespondInput) { this.respondCalls.push(input); return this.onRespond(input); }
 }
 
@@ -163,29 +157,27 @@ export function createTestEngine(opts: {
   env?: Record<string, string | undefined>;
   budget?: BudgetLedger;
   initialIso?: string;
-  dbPath?: string;
-  logMessageContent?: boolean;
   groupId?: string;
   groupName?: string;
   members?: PersonRef[];
 } = {}) {
-  const db = openDatabase(opts.dbPath ?? ':memory:');
+  const db = openDatabase(':memory:');
   const store = new Store(db);
   const clock = new FakeClock(opts.initialIso ?? '2026-12-09T15:00:00Z');
   const wa = new FakeWhatsApp();
   const llm = new FakeLlm();
   const config = makeTestConfig(opts.env);
   const budget = opts.budget ?? new BudgetLedger(':memory:', { monthlyBudgetUsd: config.monthlyBudgetUsd });
-  const sink = new FakeLogSink({ logMessageContent: opts.logMessageContent ?? config.logMessageContent, clock });
+  const sink = new FakeLogSink({ clock });
   const engine = new ICEstenteEngine({ store, wa, llm, budget, config, clock, log: sink.logger });
-  const groupId = opts.groupId ?? DEFAULT_GROUP_ID;
+  const groupId = opts.groupId ?? '1203630100@g.us';
   wa.groups.set(groupId, opts.members ?? [
     { jid: BOT_JID, phone: '5511900000000' },
     { jid: AUTH_JID, phone: '5511999991111' },
     { jid: FRIEND_JID, phone: '8613800138000' },
   ]);
   if (opts.groupName) wa.groupNames.set(groupId, opts.groupName);
-  return { db, store, clock, wa, llm, config, budget, sink, engine, groupId };
+  return { store, clock, wa, llm, budget, sink, engine, groupId };
 }
 
 let testMsgSeq = 1;

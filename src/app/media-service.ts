@@ -7,8 +7,6 @@ import {
   classifyMediaAttachment,
   decodeTextMedia,
   isMediaAttachmentKind,
-  MAX_DOCUMENT_BYTES,
-  MAX_IMAGE_BYTES,
   mediaExtractSummary,
   resolveMediaSpec,
 } from '../domain/media.ts';
@@ -328,7 +326,7 @@ export class MediaService {
 
   // ---------------------------------------------------------------- on-demand image & document extraction
   /** Ensures a single image/document message is extracted once on demand (concurrency cap = 1). */
-  async ensureExtracted(
+  private async ensureExtracted(
     messageId: number,
     work: PaidWork,
     authorized: () => Promise<boolean>,
@@ -589,13 +587,15 @@ export class MediaService {
       return { message: this.store.getMessage(msg.id), status: 'unauthorized' };
     }
 
-    const preSpec = resolveMediaSpec(msg.kind, msg.mediaMime, msg.mediaName);
-    const maxBytes = preSpec?.maxBytes ?? (msg.kind === 'image' ? MAX_IMAGE_BYTES : MAX_DOCUMENT_BYTES);
-    const maxMb = preSpec?.maxMb ?? (msg.kind === 'image' ? 6 : 12);
+    const spec = resolveMediaSpec(msg.kind, msg.mediaMime, msg.mediaName);
+    if (!spec) {
+      this.store.skipMedia(msg.id);
+      return { message: this.store.getMessage(msg.id), status: 'skipped' };
+    }
 
     let payload: { bytes: Uint8Array; mimeType: string } | null = null;
     try {
-      payload = msg.mediaRef ? await this.wa.downloadMedia(msg.mediaRef, { maxBytes }) : null;
+      payload = msg.mediaRef ? await this.wa.downloadMedia(msg.mediaRef, { maxBytes: spec.maxBytes }) : null;
     } catch (err) {
       if (err instanceof MediaTooLargeError) {
         this.store.skipMedia(msg.id, err.receivedBytes);
@@ -603,11 +603,11 @@ export class MediaService {
           messageId: msg.id,
           chatId: msg.chatId,
           kind: msg.kind,
-          mimeType: preSpec?.mimeType ?? msg.mediaMime,
+          mimeType: spec.mimeType,
           bytes: err.receivedBytes,
           maxBytes: err.maxBytes,
         });
-        return { message: this.store.getMessage(msg.id), status: 'skipped', maxMb };
+        return { message: this.store.getMessage(msg.id), status: 'skipped', maxMb: spec.maxMb };
       }
       const permanent = isPermanentDownloadError(err);
       const updated = this.store.failAttachment(msg.id, permanent);
@@ -645,23 +645,6 @@ export class MediaService {
     }
 
     const bytes = payload.bytes;
-    const spec = resolveMediaSpec(msg.kind, msg.mediaMime ?? payload.mimeType, msg.mediaName);
-    if (!spec) {
-      this.store.skipMedia(msg.id, bytes.byteLength);
-      return { message: this.store.getMessage(msg.id), status: 'skipped' };
-    }
-    if (bytes.byteLength > spec.maxBytes) {
-      this.store.skipMedia(msg.id, bytes.byteLength);
-      this.log.info('media.skipped_size', {
-        messageId: msg.id,
-        chatId: msg.chatId,
-        kind: msg.kind,
-        mimeType: spec.mimeType,
-        bytes: bytes.byteLength,
-        maxBytes: spec.maxBytes,
-      });
-      return { message: this.store.getMessage(msg.id), status: 'skipped', maxMb: spec.maxMb };
-    }
 
     const sha256 = createHash('sha256').update(bytes).digest('hex');
     const cached = this.store.findMediaByHash(msg.kind, sha256);

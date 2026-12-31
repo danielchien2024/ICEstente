@@ -92,15 +92,12 @@ export function parseHashIdList(raw: string): number[] {
   return ids;
 }
 
-/** Resolves reply language for personal DM commands/notices: explicit text -> profile -> fallback text -> defaultLang. */
+/** Resolves reply language for personal DM commands/notices: profile -> fallback text -> defaultLang. */
 export function resolvePersonalLang(opts: {
-  text?: string | null;
   profile: { pt: number; zh: number } | null;
   fallbackText?: string | null;
   defaultLang: Lang;
 }): Lang {
-  const direct = detectLang(opts.text);
-  if (direct === 'pt' || direct === 'zh') return direct;
   if (opts.profile && opts.profile.pt !== opts.profile.zh) return opts.profile.zh > opts.profile.pt ? 'zh' : 'pt';
   const fallback = detectLang(opts.fallbackText);
   if (fallback === 'pt' || fallback === 'zh') return fallback;

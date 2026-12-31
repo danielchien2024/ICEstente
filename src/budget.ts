@@ -54,6 +54,10 @@ export const usdToMicros = (usd: number): number => Math.round(usd * 1_000_000);
 const billingClock = createLocalClock('America/Los_Angeles');
 const DEFAULT_MONTHLY_BUDGET_USD = 100;
 
+export function billingMonth(now: number): string {
+  return billingClock.parts(now).date.slice(0, 7);
+}
+
 export type BudgetDenyReason = 'monthly_limit';
 
 interface BudgetSnapshot {
@@ -63,7 +67,6 @@ interface BudgetSnapshot {
   monthlyLimitMicros: number;
   /** Remaining allowance in micro-dollars, or null when unlimited (`monthlyLimitMicros === 0`). */
   monthlyRemainingMicros: number | null;
-  activeReservations: number;
 }
 
 interface BudgetLedgerOptions {
@@ -139,21 +142,20 @@ export class BudgetLedger {
   }
 
   snapshot(now: number): BudgetSnapshot {
-    return this.snapshotFor(billingClock.parts(now).date.slice(0, 7));
+    return this.snapshotFor(billingMonth(now));
   }
 
   private snapshotFor(month: string): BudgetSnapshot {
-    const row = this.db.prepare(`SELECT
-        COALESCE(SUM(CASE WHEN status = 'reserved' THEN reserved_micros ELSE actual_micros END), 0) AS spent,
-        COUNT(*) FILTER (WHERE status = 'reserved') AS active
-      FROM budget_ledger WHERE month = ? AND status <> 'released'`).get(month)!;
+    const row = this.db.prepare(
+      `SELECT COALESCE(SUM(CASE WHEN status = 'reserved' THEN reserved_micros ELSE actual_micros END), 0) AS spent
+       FROM budget_ledger WHERE month = ? AND status <> 'released'`,
+    ).get(month)!;
     const monthSpentMicros = Number(row.spent);
     const monthlyLimitMicros = this.monthlyLimitMicros;
     return {
       month,
       monthSpentMicros,
       monthlyLimitMicros,
-      activeReservations: Number(row.active),
       monthlyRemainingMicros: monthlyLimitMicros > 0 ? Math.max(0, monthlyLimitMicros - monthSpentMicros) : null,
     };
   }

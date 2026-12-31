@@ -1,4 +1,4 @@
-export interface LocalTimeParts {
+interface LocalTimeParts {
   year: number;
   month: number;
   day: number;
@@ -19,7 +19,7 @@ function pad2(n: number): string {
   return String(n).padStart(2, '0');
 }
 
-/** Pure local clock/calendar utility shared by tasks and scheduled messages (zero I/O). */
+/** Pure local clock/calendar utility for time-zone-aware timestamps and scheduling (zero I/O). */
 export function createLocalClock(timeZone: string): LocalClock {
   const dtf = new Intl.DateTimeFormat('en-US', {
     timeZone,

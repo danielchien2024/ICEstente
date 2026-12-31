@@ -1,7 +1,7 @@
 import type { SQLInputValue, StatementSync } from 'node:sqlite';
 import type { MemoryNote } from '../app/ports.ts';
 import { phoneJid, refIds } from '../domain/identity.ts';
-import type { StoredSchedule, StoredTask } from '../domain/personal.ts';
+import type { StoredSchedule } from '../domain/personal.ts';
 import type {
   ChatType,
   DetectedLang,
@@ -94,16 +94,6 @@ function toChat(r: Row): ChatRow {
   };
 }
 
-function toTask(r: Row): StoredTask {
-  return {
-    owner: String(r['owner']),
-    id: Number(r['id']),
-    chatId: String(r['chat_id']),
-    text: String(r['text']),
-    createdAt: Number(r['created_at']),
-  };
-}
-
 function toSchedule(r: Row): StoredSchedule {
   return {
     owner: String(r['owner']),
@@ -119,17 +109,7 @@ export interface StoredNote extends MemoryNote {
   audience?: string;
 }
 
-interface StoredReaction {
-  chatId: string;
-  messageId: number;
-  requestId: number | null;
-  participantId: string;
-  participantRole: ParticipantRole;
-  emoji: FeedbackEmoji;
-  timestamp: number;
-}
-
-/** Unified SQLite repository for conversations, memory, reactions, tasks, and scheduled messages. */
+/** Unified SQLite repository for conversations, memory, reactions, and scheduled messages. */
 export class Store {
   readonly db: Db;
   private readonly cache = new Map<string, StatementSync>();
@@ -304,12 +284,14 @@ export class Store {
   }
 
   ensureChat(id: string, type: ChatType, name: string | null): ChatRow {
-    this.run(
-      `INSERT INTO chats (id, type, name, status) VALUES (?, ?, ?, 'unknown')
-       ON CONFLICT (id) DO UPDATE SET name = COALESCE(excluded.name, chats.name)`,
-      id, type, name,
+    return toChat(
+      this.get(
+        `INSERT INTO chats (id, type, name, status) VALUES (?, ?, ?, 'unknown')
+         ON CONFLICT (id) DO UPDATE SET name = COALESCE(excluded.name, chats.name)
+         RETURNING *`,
+        id, type, name,
+      )!,
     );
-    return this.getChat(id) as ChatRow;
   }
 
   setChatStatus(id: string, status: ChatStatus, leaveAfter: number | null, now: number): void {
@@ -325,14 +307,9 @@ export class Store {
     }
   }
 
-  listGroups(statuses: readonly ChatStatus[]): ChatRow[] {
+  listChats(type: ChatType, statuses: readonly ChatStatus[]): ChatRow[] {
     const placeholders = statuses.map(() => '?').join(',');
-    return this.all(`SELECT * FROM chats WHERE type = 'group' AND status IN (${placeholders}) ORDER BY id`, ...statuses).map(toChat);
-  }
-
-  listDirectChats(statuses: readonly ChatStatus[] = ['active']): ChatRow[] {
-    const placeholders = statuses.map(() => '?').join(',');
-    return this.all(`SELECT * FROM chats WHERE type = 'direct' AND status IN (${placeholders}) ORDER BY id`, ...statuses).map(toChat);
+    return this.all(`SELECT * FROM chats WHERE type = ? AND status IN (${placeholders}) ORDER BY id`, type, ...statuses).map(toChat);
   }
 
   // ---------------------------------------------------------------- identity & profiles
@@ -766,7 +743,15 @@ export class Store {
   }
 
   /** Inserts or replaces the active 👍/👎 reaction for (bot message, resolved participant), collapsing any prior LID alias. */
-  upsertReaction(r: Omit<StoredReaction, 'participantId'> & { sender: PersonRef }): void {
+  upsertReaction(r: {
+    chatId: string;
+    messageId: number;
+    requestId: number | null;
+    sender: PersonRef;
+    participantRole: ParticipantRole;
+    emoji: FeedbackEmoji;
+    timestamp: number;
+  }): void {
     transaction(this.db, () => {
       const { personId, aliases } = this.reactionAliases(r.sender);
       const stale = aliases.filter((id) => id !== personId);
@@ -802,70 +787,7 @@ export class Store {
     );
   }
 
-  listReactions(messageId?: number): StoredReaction[] {
-    const rows =
-      messageId === undefined
-        ? this.all('SELECT * FROM reactions ORDER BY ts ASC, message_id ASC, participant_id ASC')
-        : this.all('SELECT * FROM reactions WHERE message_id = ? ORDER BY ts ASC, participant_id ASC', messageId);
-    return rows.map((r) => ({
-      chatId: String(r['chat_id']),
-      messageId: Number(r['message_id']),
-      requestId: n(r['request_id']),
-      participantId: String(r['participant_id']),
-      participantRole: String(r['participant_role']) as ParticipantRole,
-      emoji: String(r['emoji']) as FeedbackEmoji,
-      timestamp: Number(r['ts']),
-    }));
-  }
-
-  // ---------------------------------------------------------------- personal numbered items (tasks & schedules)
-  private deleteOwnerItems(table: 'tasks' | 'scheduled_messages', owner: string, ids: readonly number[]): { removed: number[]; missing: number[] } {
-    const deleted = new Set(
-      this.all(`DELETE FROM ${table} WHERE owner = ? AND id IN (SELECT value FROM json_each(?)) RETURNING id`, owner, JSON.stringify(ids))
-        .map((r) => Number(r['id'])),
-    );
-    const removed: number[] = [];
-    const missing: number[] = [];
-    for (const id of ids) (deleted.has(id) ? removed : missing).push(id);
-    return { removed, missing };
-  }
-
-  private compactOwnerItems<T extends { id: number }>(table: 'tasks' | 'scheduled_messages', owner: string, items: T[]): T[] {
-    if (items.every((item, i) => item.id === i + 1)) return items;
-    return transaction(this.db, () =>
-      items.map((item, i) => {
-        const nextId = i + 1;
-        if (item.id !== nextId) this.run(`UPDATE ${table} SET id = ? WHERE owner = ? AND id = ?`, nextId, owner, item.id);
-        return { ...item, id: nextId };
-      }),
-    );
-  }
-
-  createTask(owner: string, chatId: string, text: string, now: number): StoredTask {
-    return toTask(
-      this.get(
-        `INSERT INTO tasks (owner, id, chat_id, text, created_at)
-         SELECT ?, COALESCE(MAX(id), 0) + 1, ?, ?, ?
-         FROM tasks WHERE owner = ?
-         RETURNING owner, id, chat_id, text, created_at`,
-        owner, chatId, text, now, owner,
-      )!,
-    );
-  }
-
-  listOpenTasks(owner: string): StoredTask[] {
-    return this.all('SELECT owner, id, chat_id, text, created_at FROM tasks WHERE owner = ? ORDER BY id ASC', owner).map(toTask);
-  }
-
-  deleteTasks(owner: string, ids: readonly number[]): { closed: number[]; missing: number[] } {
-    const { removed, missing } = this.deleteOwnerItems('tasks', owner, ids);
-    return { closed: removed, missing };
-  }
-
-  compactTasks(owner: string): StoredTask[] {
-    return this.compactOwnerItems('tasks', owner, this.listOpenTasks(owner));
-  }
-
+  // ---------------------------------------------------------------- personal scheduled messages
   createSchedule(owner: string, targetChatId: string, text: string, sendAt: number): StoredSchedule {
     return toSchedule(
       this.get(
@@ -893,11 +815,30 @@ export class Store {
   }
 
   deleteSchedules(owner: string, ids: readonly number[]): { deleted: number[]; missing: number[] } {
-    const { removed, missing } = this.deleteOwnerItems('scheduled_messages', owner, ids);
-    return { deleted: removed, missing };
+    const removed = new Set(
+      this.all(
+        'DELETE FROM scheduled_messages WHERE owner = ? AND id IN (SELECT value FROM json_each(?)) RETURNING id',
+        owner,
+        JSON.stringify(ids),
+      ).map((r) => Number(r['id'])),
+    );
+    const deleted: number[] = [];
+    const missing: number[] = [];
+    for (const id of ids) (removed.has(id) ? deleted : missing).push(id);
+    return { deleted, missing };
   }
 
   compactSchedules(owner: string): StoredSchedule[] {
-    return this.compactOwnerItems('scheduled_messages', owner, this.listPendingSchedules(owner));
+    const items = this.listPendingSchedules(owner);
+    if (items.every((item, i) => item.id === i + 1)) return items;
+    return transaction(this.db, () =>
+      items.map((item, i) => {
+        const nextId = i + 1;
+        if (item.id !== nextId) {
+          this.run('UPDATE scheduled_messages SET id = ? WHERE owner = ? AND id = ?', nextId, owner, item.id);
+        }
+        return { ...item, id: nextId };
+      }),
+    );
   }
 }

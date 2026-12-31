@@ -1,23 +1,15 @@
 import type { Config } from '../config.ts';
 import { isGroupJid } from '../domain/identity.ts';
-import { createLocalClock, isWeekday, type LocalClock } from '../domain/local-clock.ts';
+import { createLocalClock, type LocalClock } from '../domain/local-clock.ts';
 import {
   formatScheduleConfirmation,
   formatScheduleInvalidId,
   formatScheduleList,
   formatSchedulesCancelled,
   formatScheduleTarget,
-  formatTaskCreated,
-  formatTaskInvalidId,
-  formatTaskList,
-  formatTaskReminder,
-  formatTasksDone,
-  formatTasksForPrompt,
-  isCreatedBeforeLocalNine,
-  parsePersonalCommand,
-  pickMostRecentTaskChatId,
+  parseScheduleCommand,
   resolveScheduleSendAt,
-  type PersonalCommand,
+  type ScheduleCommand,
   type ScheduleSpec,
   type ScheduleTarget,
   type StoredSchedule,
@@ -31,8 +23,7 @@ import type { Clock, Logger, WhatsAppPort } from './ports.ts';
 const COMMAND_MAX_AGE_MS = 10 * 60_000;
 const MAX_SEEN_WA_IDS = 200;
 
-type PersonalCommandOutcome =
-  | { status: 'task_replied'; responseWaId: string }
+type ScheduleCommandOutcome =
   | { status: 'schedule_replied'; responseWaId: string }
   | { status: 'ignored'; reason: string };
 
@@ -55,10 +46,10 @@ interface PersonalServiceDeps {
 }
 
 /**
- * Unified personal-scope service for Admin (unified DMs) and ICE DMs:
- * - Intercepts `/t`, `/ok`, `/s`, and `/sx` at 0 tokens outside conversation history/FTS5.
- * - Exposes read-only `<OPEN_TASKS>` lines and validates/rolls back natural scheduled messages.
- * - Runs weekday 09:00 task reminders, due schedule dispatch, and Monday 09:00 `#1..#N` compaction.
+ * Personal-scope scheduled messages service for Admin (unified DMs) and ICE DMs:
+ * - Intercepts `/s` and `/sx` at 0 tokens outside conversation history/FTS5.
+ * - Validates and rolls back natural scheduled messages from the main respond turn.
+ * - Runs due schedule dispatch (revalidating access) and Monday 09:00 `#1..#N` compaction.
  */
 export class PersonalService {
   private readonly store: Store;
@@ -87,16 +78,11 @@ export class PersonalService {
     this.localClock = createLocalClock(deps.config.timeZone);
   }
 
-  promptTaskLines(owner: string): string[] {
-    return formatTasksForPrompt(this.store.listOpenTasks(owner));
-  }
-
   private defaultLang(owner: string): Lang {
     return owner === this.auth.iceMemoryScope ? 'zh' : this.config.dmLang;
   }
 
   private async sendDirect(
-    logPrefix: 'task' | 'schedule',
     chatId: string,
     text: string,
     replyToWaId?: string,
@@ -105,26 +91,24 @@ export class PersonalService {
       const sent = await this.wa.sendMessage(chatId, text, replyToWaId ? { replyToWaId } : undefined);
       return { status: 'sent', waId: sent.waId };
     } catch (err) {
-      this.log.warn(`${logPrefix}.send_failed`, { chatId, error: err });
+      this.log.warn('schedule.send_failed', { chatId, error: err });
       return { status: 'send_failed' };
     }
   }
 
-  /** Intercepts own non-forwarded text `/t`, `/ok`, `/s`, `/sx` commands in Admin/ICE DMs before message persistence. */
+  /** Intercepts own non-forwarded text `/s` and `/sx` commands in Admin/ICE DMs before message persistence. */
   async tryHandleDirectMessage(
     msg: InboundMessage,
     senderId: string,
     now: number,
     onMatch: () => void,
-  ): Promise<PersonalCommandOutcome | null> {
+  ): Promise<ScheduleCommandOutcome | null> {
     if (msg.kind !== 'text' || msg.isForwarded) return null;
     const owner = this.auth.personalDirectScope(msg.chatId, senderId);
     if (!owner) return null;
-    const parsed = parsePersonalCommand(msg.text);
-    if (!parsed) return null;
-    if (msg.offline) {
-      return { status: 'ignored', reason: parsed.domain === 'task' ? 'offline_task_command' : 'offline_schedule_command' };
-    }
+    const cmd = parseScheduleCommand(msg.text);
+    if (!cmd) return null;
+    if (msg.offline) return { status: 'ignored', reason: 'offline_schedule_command' };
 
     const dedupKey = `${msg.chatId}:${msg.messageId}`;
     if (this.seenWaIds.has(dedupKey)) return { status: 'ignored', reason: 'duplicate' };
@@ -141,45 +125,17 @@ export class PersonalService {
       if (!(await this.auth.isPersonalDirectAuthorized(owner, msg.chatId))) {
         return { status: 'ignored', reason: this.auth.isConnected() ? 'unauthorized_dm' : 'disconnected' };
       }
-      const replyText = this.executeCommand(owner, msg.chatId, senderId, parsed);
-      const sent = await this.sendDirect(parsed.domain, msg.chatId, replyText, msg.messageId);
+      const replyText = this.executeCommand(owner, msg.chatId, senderId, cmd);
+      const sent = await this.sendDirect(msg.chatId, replyText, msg.messageId);
       if (sent.status !== 'sent') return { status: 'ignored', reason: 'send_failed' };
-      return {
-        status: parsed.domain === 'task' ? 'task_replied' : 'schedule_replied',
-        responseWaId: sent.waId,
-      };
+      return { status: 'schedule_replied', responseWaId: sent.waId };
     });
   }
 
-  private executeCommand(owner: string, chatId: string, senderId: string, parsed: PersonalCommand): string {
+  private executeCommand(owner: string, chatId: string, senderId: string, cmd: ScheduleCommand): string {
     const profile = this.store.getProfile(senderId);
     const defaultLang = this.defaultLang(owner);
 
-    if (parsed.domain === 'task') {
-      const { cmd } = parsed;
-      if (cmd.kind === 'list') {
-        const open = this.store.listOpenTasks(owner);
-        const lang = resolvePersonalLang({ profile, fallbackText: open.map((t) => t.text).join(' '), defaultLang });
-        this.log.info('task.listed', { owner, chatId, count: open.length });
-        return formatTaskList(open, lang);
-      }
-      if (cmd.kind === 'add') {
-        const created = this.store.createTask(owner, chatId, cmd.text, this.clock.now());
-        const lang = resolvePersonalLang({ text: created.text, profile, defaultLang });
-        this.log.info('task.created', { owner, chatId, taskId: created.id, taskText: created.text });
-        return formatTaskCreated(created, lang);
-      }
-      if (cmd.ids.length === 0) {
-        this.log.info('task.close_rejected', { owner, chatId, reason: 'invalid_id' });
-        return formatTaskInvalidId(resolvePersonalLang({ profile, defaultLang }));
-      }
-      const { closed, missing } = this.store.deleteTasks(owner, cmd.ids);
-      if (closed.length > 0) this.log.info('task.closed', { owner, chatId, taskIds: closed, missingIds: missing });
-      else this.log.info('task.close_rejected', { owner, chatId, taskIds: missing, reason: 'not_found' });
-      return formatTasksDone(closed, missing, resolvePersonalLang({ profile, defaultLang }));
-    }
-
-    const { cmd } = parsed;
     if (cmd.kind === 'list') {
       const pending = this.store.listPendingSchedules(owner);
       const lang = resolvePersonalLang({ profile, fallbackText: pending.map((s) => s.text).join(' '), defaultLang });
@@ -259,59 +215,14 @@ export class PersonalService {
     }
   }
 
-  /** Periodic/reconnect maintenance: daily task reminders + due scheduled messages + Monday 09:00 compaction. */
+  /** Periodic/reconnect maintenance: dispatches due scheduled messages and compacts IDs on Mondays from 09:00. */
   runMaintenance(): Promise<void> {
     if (this.maintenanceRun) return this.maintenanceRun;
-    const run = (async () => {
-      await this.runDailyReminders();
-      await this.runDueSchedulesAndCompact();
-    })().finally(() => {
+    const run = this.runDueSchedulesAndCompact().finally(() => {
       if (this.maintenanceRun === run) this.maintenanceRun = null;
     });
     this.maintenanceRun = run;
     return run;
-  }
-
-  private async runDailyReminders(): Promise<void> {
-    const owners = this.auth.personalScopes();
-    if (owners.length === 0 || this.isStopping() || !this.auth.isConnected()) return;
-
-    const now = this.clock.now();
-    const local = this.localClock.parts(now);
-    if (!isWeekday(local.weekday) || local.hour < 9) return;
-
-    for (const owner of owners) {
-      if (this.isStopping() || !this.auth.isConnected()) break;
-      const kvKey = `task_reminder_date:${owner}`;
-      if (this.store.getKv(kvKey) === local.date) continue;
-
-      let open = this.store.listOpenTasks(owner);
-      if (!open.some((t) => isCreatedBeforeLocalNine(this.localClock.parts(t.createdAt), local.date))) {
-        this.store.setKv(kvKey, local.date);
-        continue;
-      }
-
-      const targetChatId = pickMostRecentTaskChatId(open)!;
-      if (!(await this.auth.isPersonalDirectAuthorized(owner, targetChatId))) continue;
-      if (local.weekday === 'Mon') open = this.store.compactTasks(owner);
-
-      const personId = this.store.resolve({ jid: targetChatId }).personId;
-      const lang = resolvePersonalLang({
-        profile: this.store.getProfile(personId),
-        fallbackText: open.map((t) => t.text).join(' '),
-        defaultLang: this.defaultLang(owner),
-      });
-      const sent = await this.sendDirect('task', targetChatId, formatTaskReminder(open, lang));
-      if (sent.status !== 'sent') continue;
-      this.store.setKv(kvKey, local.date);
-      this.log.info('task.reminder_sent', {
-        owner,
-        chatId: targetChatId,
-        date: local.date,
-        count: open.length,
-        waId: sent.waId,
-      });
-    }
   }
 
   private async runDueSchedulesAndCompact(): Promise<void> {

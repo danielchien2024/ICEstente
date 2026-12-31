@@ -1,18 +1,18 @@
-# Avisos de terceiros (Third-Party Notices)
+# Third-Party Notices
 
-Este arquivo registra o código e o material de terceiros reutilizados no ICEstente, com as respectivas licenças.
+This document records third-party code and reference material reused in ICEstente along with their respective licenses.
 
 ## WispBot
 
-- **Projeto:** https://github.com/najibelmokhtari/wispbot
-- **Versão de referência:** commit `6e48097`
-- **Licença:** MIT
-- **Uso no ICEstente:** referência arquitetural e reaproveitamento seletivo de padrões de normalização de mensagens, reconexão e detecção offline do Baileys (reescritos em TypeScript para Baileys v7).
+- **Project:** https://github.com/najibelmokhtari/wispbot
+- **Reference version:** commit `6e48097`
+- **License:** MIT
+- **Usage in ICEstente:** architectural reference and selective reuse of Baileys message normalization, exponential reconnect backoff, and offline catch-up detection patterns (rewritten in TypeScript for Baileys v7).
 
-| Arquivo ICEstente | Origem WispBot | Tipo de uso |
-|---|---|---|
-| `src/whatsapp/normalize.ts` | `src/bot.js` (L183–247) | Padrões de extração de texto, mídia, citação e mapeamento de tipos adaptados para Baileys v7 |
-| `src/whatsapp/baileys-adapter.ts` | `src/bot.js` (L623–664, L987–1267) | Padrões de espera exponencial na reconexão, detecção de mensagens offline e coleta de LIDs (sem autoatualização) |
+| ICEstente File | WispBot Origin | Usage Summary |
+| --- | --- | --- |
+| `src/whatsapp/normalize.ts` | `src/bot.js` (L183–247) | Text, media, quote extraction, and message-kind mapping adapted for Baileys v7 |
+| `src/whatsapp/baileys-adapter.ts` | `src/bot.js` (L623–664, L987–1267) | Exponential reconnect backoff, offline message detection, and LID collection patterns (without self-update) |
 
 ```
 MIT License
@@ -38,7 +38,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Modelo de cabeçalho para arquivos portados
+### Attribution Header Template for Ported Files
 
 ```ts
 // Portions adapted from WispBot (https://github.com/najibelmokhtari/wispbot)
