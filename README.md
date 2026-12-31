@@ -56,15 +56,15 @@ flowchart LR
 
 ## Engineering Architecture
 
-Built as a lean, single-process production system prioritizing operational simplicity, strict isolation, and low recurring infrastructure cost:
+Built as a lean, single-process production system prioritizing operational simplicity, strict data isolation, and low recurring infrastructure cost:
 
 | Layer | Engineering Highlights |
 | --- | --- |
-| **Runtime & Structure** | Node.js ≥ 26 running native ESM TypeScript (`erasableSyntaxOnly`, zero build step); pure I/O-free domain layer (`src/domain`) decoupled from WhatsApp (Baileys v7) and Gemini (`@google/genai`) behind explicit ports (`src/app/ports.ts`). |
-| **Persistence & Retrieval** | Three isolated `node:sqlite` databases: clean v1 conversation schema (zero triggers), dedicated WhatsApp Signal/session store, and an exclusively locked micro-dollar financial ledger. Bilingual FTS5 search combines accent-insensitive Portuguese prefix stemming with Han unigrams/bigrams, selective token-budgeted context assembly, and incremental LLM memory consolidation with mandatory source-ID traceability. |
-| **Media & File Pipeline** | Streamed size-bounded downloads, concurrency-capped on-demand extraction (`gemini-4-neon`) with `kind`-scoped SHA-256 deduplication, contextual multi-file selection (`gemini-4-hydrogen`), and zero-dependency in-memory `.xlsx`/`.csv`/`.docx` generation over `node:zlib` (CSV formula neutralization, zero raw binaries stored in SQLite). |
-| **Cost & Security Controls** | Preventive budget reservation/settlement (`callPaid`), automatic technical error and PII sanitization in JSON logs, fail-closed model pricing, and cryptographic retry scoping restricted strictly to the assistant's own outbound messages. |
-| **Operations & Verification** | Deterministic, 100% offline `node:test` suite exercising real SQLite and fakes; single-VM Google Cloud hosting (`e2-micro`, IPv6-first, `systemd` hardening, online WAL SQLite snapshots uploaded to create-only Cloud Storage with MD5 checksums, and Cloud Monitoring health heartbeats). |
+| **Layered Core & Adapters** | Runs natively on Node.js ≥ 26 with TypeScript and zero build step. Pure business rules sit at the center, cleanly decoupled from the WhatsApp and Gemini integrations behind explicit boundaries and minimal runtime dependencies. |
+| **Local Storage & Bilingual Search** | Three independent embedded SQLite databases separate conversation history, WhatsApp session credentials, and financial tracking. Bilingual full-text search combines accent-insensitive Portuguese matching with Chinese character/bigram lookup, selective token-budgeted context assembly, and incremental memory consolidation with mandatory source traceability. |
+| **On-Demand Media & Native Files** | Voice notes are transcribed once and reused; images and documents are downloaded on demand through size-bounded streams with single-file concurrency, duplicate-content caching, and automatic selection of relevant recent attachments. Spreadsheets (`.xlsx`, `.csv`) and Word documents (`.docx`) are generated natively in memory with formula-injection protection and zero raw binaries persisted on disk. |
+| **Budget & Security Controls** | Every AI step reserves spend preventively under a configurable monthly USD ceiling with fail-closed model pricing. Structured operational logs scrub message content and technical error details by default, and cryptographic message resends are restricted strictly to the assistant's own replies. |
+| **Continuous Operations** | Verified by a fast, deterministic offline test suite using real SQLite and transport fakes. Hosted on a single hardened Google Cloud VM over IPv6 with daily online snapshots validated for integrity, uploaded to write-only cloud storage, and paired with automated health heartbeats. |
 
 ### Technical Documentation
 - [Architecture & ADRs](ARCHITECTURE.md)
