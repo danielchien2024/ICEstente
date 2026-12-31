@@ -1,14 +1,14 @@
 # ICEstente
 
-> **A bilingual conversational interpreter and private executive assistant for Brazil ⇄ China operations on WhatsApp.**
+> **A bilingual conversational interpreter and private executive assistant for teams and businesses in Brazil operating in Portuguese and Mandarin (`pt-BR ⇄ zh-Hans`) on WhatsApp.**
 >
-> Cross-border teams coordinate daily across Portuguese and Mandarin — juggling fast-moving WhatsApp groups, long voice notes, invoices, contracts, spreadsheets, and an 11-hour time-zone gap. **ICEstente** stays quietly inside those chats, keeps track of what was actually decided, and steps in only when called.
+> Bilingual teams in Brazil coordinate daily across Portuguese and Mandarin — juggling fast-moving WhatsApp groups, long voice notes, invoices, contracts, and spreadsheets. **ICEstente** stays quietly inside those chats, keeps track of what was actually decided, and steps in only when called.
 
 ## How It Works
 
 ```mermaid
 flowchart LR
-  subgraph G["Brazil ⇄ China Working Groups"]
+  subgraph G["Portuguese ⇄ Mandarin Working Groups"]
     G1["Silent context tracking"] --> G2["On-demand @ICEstente or reply"]
     G2 --> G3["pt-BR ⇄ zh-Hans interpretation, voice & files"]
   end
