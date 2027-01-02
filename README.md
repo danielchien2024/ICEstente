@@ -35,36 +35,46 @@ flowchart LR
 
 | Workspace | Situation in WhatsApp | What ICEstente Delivers |
 | --- | --- | --- |
-| **Working Groups** | Fast threads mixing Portuguese and Mandarin with suppliers, brokers, lawyers, or partners | Stays 100% silent until `@mentioned` or replied to; interprets messages in the opposite language while preserving deadlines, currencies, Chinese numeric units (`万` / `亿`), and trade codes |
-| **Voice Notes** | Long Portuguese, Mandarin, or code-switched audio messages | Transcribes automatically once and reuses the transcript across follow-up questions and history searches |
-| **Incoming Files** | Photos, screenshots, PDFs, contracts, and Excel sheets dropped into busy threads | Zero wasted downloads on arrival; opens images (`JPG`, `PNG`, `WEBP`) and documents (`PDF`, `DOCX`, `DOC`, `XLSX`, `XLS`, `CSV`, `TXT`) strictly on demand — including finding relevant recent files automatically |
-| **File Generation** | Need a clean spreadsheet, translated contract, or structured report directly in chat | Builds and sends ready-to-use Excel workbooks (`.xlsx`), `.csv` exports (when explicitly requested), and Word documents (`.docx`) straight from conversation context or focused attachments |
-| **Private Forwards** | Forward a single foreign-language message or a burst of messages and voice notes to DM | Translates single text forwards directly, or batches consecutive forwards into one clear executive briefing |
-| **Cross-Group Queries** | Ask in private what was agreed across multiple supplier or logistics groups | Searches only active groups where the executive is present and cites the exact context without digging through dozens of chats |
-| **Business-Hours Scheduling** | Draft a follow-up in private (by text or voice) for yourself or an eligible group | Schedules delivery in natural language, automatically defaulting to `09:00` of the next Mon–Fri business opening when no exact hour is given, with zero-cost listing (`/s`) and cancellation (`/sx`) |
+| **Working Groups** | Fast threads mixing Portuguese and Mandarin with suppliers, brokers, lawyers, or partners | Stays silent until `@mentioned` or replied to; interprets in the opposite language while preserving deadlines, currencies, Chinese numeric units (`万` / `亿`), and trade codes |
+| **Voice Notes** | Long Portuguese, Mandarin, or code-switched audio messages | Transcribes once automatically and reuses the transcript across follow-ups and history lookups |
+| **Incoming Files** | Photos, PDFs, contracts, and spreadsheets dropped into busy chats | Opens images (`JPG`, `PNG`, `WEBP`) and documents (`PDF`, `DOCX`, `DOC`, `XLSX`, `XLS`, `CSV`, `TXT`) strictly on demand, including finding relevant recent attachments automatically |
+| **File Generation** | Need a spreadsheet, translated contract, or report directly in chat | Generates ready-to-use Excel workbooks (`.xlsx`), `.csv` exports on request, and Word documents (`.docx`) from conversation context or focused files |
+| **Private Forwards** | Forward a single message or a burst of messages and voice notes to DM | Translates single text forwards directly or groups consecutive forwards into one concise briefing |
+| **Cross-Group Queries** | Ask in private what was agreed across multiple working groups | Searches only active groups where the executive is present and cites the relevant context |
+| **Business-Hours Scheduling** | Draft a follow-up in private by text or voice for yourself or an eligible group | Schedules delivery in natural language, defaulting to `09:00` on the next weekday opening, with zero-cost listing (`/s`) and cancellation (`/sx`) |
 
 ## Privacy, Access Governance & Cost Control
 
 | Guarantee | What It Means in Practice |
 | --- | --- |
-| **Presence-Based Access** | A group remains active only while an authorized principal is present. If membership cannot be confirmed, processing pauses immediately; if authorization is lost, the assistant stops and can automatically leave after reconfirmation. |
-| **Strict Memory Isolation** | Group replies never leak information into other groups. Private cross-group lookups never surface messages from periods when a principal was absent, and each executive's personal workspace stays isolated. |
-| **Predictable Monthly Spend** | Every AI call runs under a configurable monthly USD ceiling. Routine operations — access checks, group help, feedback reactions, `/s` / `/sx` commands, and scheduled dispatches — consume zero AI tokens. |
-| **Content-Free Production Logs** | Message bodies, voice transcripts, file names, attachment extracts, and scheduled message text are stripped from structured operational logs by default. |
+| **Presence-Based Access** | Groups stay active only while an authorized principal is present; uncertain membership pauses immediately, and lost access stops replies with optional automatic exit. |
+| **Strict Memory Isolation** | Group answers never leak across groups; private queries exclude periods when a principal was absent and keep each executive workspace separate. |
+| **Predictable Monthly Spend** | Paid AI calls run under a configurable monthly USD cap; authorization, help, reactions, `/s` / `/sx`, and scheduled dispatches consume zero AI tokens. |
+| **Content-Free Logs** | Message text, transcripts, file names, attachment extracts, and scheduled message content are omitted from operational logs by default. |
 
 ---
 
 ## Engineering Architecture
 
-Built as a lean, single-process production system prioritizing operational simplicity, strict data isolation, and low recurring infrastructure cost:
+Built as a lean, single-process production system focused on operational simplicity, strict isolation, and low recurring infrastructure cost:
 
-| Layer | Engineering Highlights |
+| Layer | How It Is Built |
 | --- | --- |
-| **Layered Core & Adapters** | Runs natively on Node.js ≥ 26 with TypeScript and zero build step. Pure business rules sit at the center, cleanly decoupled from the WhatsApp and Gemini integrations behind explicit boundaries and minimal runtime dependencies. |
-| **Local Storage & Bilingual Search** | Three independent embedded SQLite databases separate conversation history, WhatsApp session credentials, and financial tracking. Bilingual full-text search combines accent-insensitive Portuguese matching with Chinese character/bigram lookup, selective token-budgeted context assembly, and incremental memory consolidation with mandatory source traceability. |
-| **On-Demand Media & Native Files** | Voice notes are transcribed once and reused; images and documents are downloaded on demand through size-bounded streams with single-file concurrency, duplicate-content caching, and automatic selection of relevant recent attachments. Spreadsheets (`.xlsx`, `.csv`) and Word documents (`.docx`) are generated natively in memory with formula-injection protection and zero raw binaries persisted on disk. |
-| **Budget & Security Controls** | Every AI step reserves spend preventively under a configurable monthly USD ceiling with fail-closed model pricing. Structured operational logs scrub message content and technical error details by default, and cryptographic message resends are restricted strictly to the assistant's own replies. |
-| **Continuous Operations** | Verified by a fast, deterministic offline test suite using real SQLite and transport fakes. Hosted on a single hardened Google Cloud VM over IPv6 with daily online snapshots validated for integrity, uploaded to write-only cloud storage, and paired with automated health heartbeats. |
+| **Core & Adapters** | Runs natively on Node.js ≥ 26 with TypeScript and zero build step. Pure domain logic sits behind explicit ports, decoupled from WhatsApp and Gemini with minimal runtime dependencies. |
+| **Storage & Search** | Three independent embedded SQLite databases separate conversations, WhatsApp session credentials, and spend tracking. Bilingual full-text indexing pairs accent-insensitive Portuguese lookup with Chinese bigram search, selective token-budgeted context assembly, and source-traced incremental memory consolidation. |
+| **Media & File Engine** | Size-bounded streaming downloads, single-file attachment concurrency, per-kind content-hash caching, and native in-memory `.xlsx`/`.csv`/`.docx` assembly with formula-injection protection and zero raw binaries persisted on disk. |
+| **Financial & Log Controls** | Preventive micro-dollar reservations with fail-closed model pricing, automatic log scrubbing for content and technical errors, and cryptographic message resends limited strictly to the assistant's own replies. |
+| **Cloud Operations** | Deterministic offline test suite over real SQLite and transport fakes; deployed on one hardened IPv6-first Google Cloud VM with validated daily online snapshots in write-only cloud storage and automated health heartbeats. |
+
+## Local Verification
+
+Requires **Node.js >= 26**. The automated test suite runs 100% offline with zero network calls or API keys:
+
+```bash
+npm ci
+npm run typecheck
+npm test
+```
 
 ### Technical Documentation
 - [Architecture & ADRs](ARCHITECTURE.md)

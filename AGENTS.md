@@ -1,25 +1,26 @@
 # AGENTS.md — Instructions for AI Agents in This Repository
 
 ## Context
-ICEstente is a bilingual (`pt-BR ⇄ zh-Hans`) conversational interpreter and executive assistant with contextual memory for WhatsApp groups and direct messages. Read [ARCHITECTURE.md](ARCHITECTURE.md) before making any changes.
+ICEstente is a bilingual (`pt-BR ⇄ zh-Hans`) WhatsApp interpreter and executive assistant. Read [ARCHITECTURE.md](ARCHITECTURE.md) before making changes — it owns all layer boundaries, access isolation, persistence, media, and budget invariants.
 
 ## Inviolable Rules
-1. **Never publish** (`git push`, PRs, releases) without explicit authorization from the owner.
-2. **Never modify** `..\wispbot`. It serves strictly as a read-only reference.
-3. **Never call paid APIs, provision cloud resources, or connect WhatsApp** without explicit authorization.
-4. **Never** request, write, or log real credentials. Secrets live exclusively in `.env` (Git-ignored).
-5. Do not add third-party dependencies without explicit justification in the PR or commit. Prefer built-in Node.js capabilities.
-6. Do not spawn external subprocesses, add self-update mechanisms, or introduce an HTTP server/web UI without an approved ADR.
-7. Code ported from WispBot or any third party must carry an attribution header in the file and be recorded in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+1. **Never publish** (`git push`, PRs, releases) without explicit owner authorization.
+2. **Never call paid APIs, provision cloud resources, or connect WhatsApp** without explicit authorization.
+3. **Never** request, write, or log real credentials; secrets live exclusively in Git-ignored `.env`.
+4. Do not add third-party dependencies without explicit justification; prefer built-in Node.js capabilities.
+5. Do not spawn external subprocesses, add self-update mechanisms, or add an HTTP server/web UI without an approved ADR.
+6. Keep any upstream third-party reference read-only, include an attribution header in ported files, and record it in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Conventions
-- **Runtime:** Node.js ≥ 26, ESM, native TypeScript execution. Use *erasable* syntax only (no enums, namespaces, parameter properties, or decorators) and include the `.ts` extension on relative imports.
-- **Directory Boundaries:** keep `src/domain` pure with zero I/O and zero imports from `src/app`. Persistence and retrieval belong in `src/memory`, spend tracking and paid-call controls in the root budget module, application ports and use cases in `src/app`, and logging plus VM CLI utilities in `src/ops`. External adapters (`src/whatsapp`, `src/ai`) must implement only the application ports.
-- **Language:** code, identifiers, commits, and repository `.md` documentation in English; AI prompts and user-facing WhatsApp messages in `pt-BR` / `zh-Hans` as applicable.
-- **Commits:** Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`…), small and focused.
-- **Tests:** automated tests under `test/` must be deterministic, use fakes, make zero network calls, and avoid fixed-time sleeps. Keep the suite lean: focus on observable behavior and critical risks, reuse helpers, and avoid repetitive scenarios or coupling to internal details or literal prompt wording.
-- **Logs:** structured JSON; **never** log message bodies, captions, file names, attachment extracts, audio transcripts, or scheduled message text unless `LOG_MESSAGE_CONTENT=true`.
-- **Data:** keep all runtime databases in `DATA_DIR` (default `%LOCALAPPDATA%\ICEstente` on Windows and `~/.local/share/icestente` on Linux), outside Git and OneDrive. Permanent reviewer rules live in [docs/revisor.md](docs/revisor.md); `.scratch/` is strictly for Git-ignored temporary files.
+- **Runtime:** Node.js ≥ 26, ESM, native TypeScript with *erasable* syntax only (no enums, namespaces, parameter properties, or decorators) and `.ts` extensions on relative imports.
+- **Boundaries:** keep `src/domain` pure (zero I/O, zero imports from `src/app`) and keep external adapters (`src/whatsapp`, `src/ai`) behind application ports.
+- **Deterministic Flows:** authorization, triggers, group help, reactions, and `/s` / `/sx` schedule commands and dispatches must remain 100% deterministic (0 AI calls).
+- **Language:** English for code, identifiers, commits, and `.md` docs; `pt-BR` / `zh-Hans` for AI prompts and user-facing WhatsApp copy.
+- **Commits:** small, focused Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`…).
+- **Tests:** lean, deterministic offline tests under `test/` using fakes, zero network calls, and no fixed-time sleeps; focus on observable behavior and critical risks without coupling to internals or literal prompt text.
+- **Logs:** structured JSON; **never** log message bodies, captions, file names, extracts, transcripts, or scheduled message text unless `LOG_MESSAGE_CONTENT=true`.
+- **Workspace & Data:** keep runtime databases in `DATA_DIR` (outside Git and OneDrive). Reviewer rules live in [docs/revisor.md](docs/revisor.md); `.scratch/` is strictly for Git-ignored temporary files.
+- **Efficiency:** read files selectively and keep final responses concise and proportional to the change.
 
 ## Commands
 ```powershell
@@ -27,12 +28,5 @@ npm test              # automated tests (100% offline)
 npm run typecheck     # tsc --noEmit
 ```
 
-## Token Economy & Security
-- Presence-based authorization, trigger detection, group help, feedback reactions, and scheduled message commands/dispatches (`/s`, `/sx`, due dispatches) must remain 100% deterministic (0 AI calls).
-- Every AI call must reserve spend preventively against the monthly USD allowance configured in `MONTHLY_BUDGET_USD` (default US$ 100; `0` tracks without blocking). Each background memory consolidation requires its own admission.
-- Supported media is processed once under strict size and memory caps and reused by content hash scoped to the media type without leaking metadata across chats. Download pointers are cleared on completion or permanent failure and kept only for transient failures.
-- Send only selectively retrieved context within the token budget to the model — never full chat history.
-- Agents: read files selectively and deliver concise, direct final responses proportional to the change.
-
 ## Definition of Done
-Tests and typecheck passing, architectural invariants satisfied, documentation updated (including an ADR for any new architectural decision), and zero secrets in the diff.
+Typecheck and tests passing, [ARCHITECTURE.md](ARCHITECTURE.md) invariants satisfied, docs updated (including an ADR for any new architectural decision), and zero secrets in the diff.
